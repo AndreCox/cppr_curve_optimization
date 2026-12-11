@@ -1,0 +1,10 @@
+/target
+/.venv
+/__pycache__
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+outputs/
+*.egg-info/
+Cargo.lock
+uv.lock

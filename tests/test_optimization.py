@@ -1,0 +1,138 @@
+"""Tests for cppr-core PyO3 bindings and multi-stage CPPR curve optimization."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from cppr_curve_optimization import (
+    MaterialSpec,
+    RobotSpec,
+    SectionSpec,
+    evaluate_cosserat,
+    evaluate_pcc,
+    initialize_robot_for_curve,
+    make_planar_s_curve,
+    make_spatial_3d_curve,
+    optimize_cosserat,
+    optimize_pcc,
+)
+
+
+def test_core_pcc_and_cosserat_sign_agreement():
+    sec = SectionSpec(
+        radius_outer_mm=3.0,
+        radius_inner_mm=1.5,
+        wall_outer_mm=1.0,
+        wall_inner_mm=1.0,
+        notch_depth_outer_mm=5.0,
+        notch_depth_inner_mm=2.0,
+        notch_length_mm=5.0,
+        uncut_length_mm=5.0,
+        segments=15,
+    )
+    robot = RobotSpec(
+        sections=[sec],
+        rolls_deg=[0.0],
+        q_mm=[3.0],
+        push_pull_mm=[-3.0],
+        gravity_enabled=False,
+    )
+    pcc = evaluate_pcc(robot)
+    cos = evaluate_cosserat(robot, samples_per_notch=4, curvature_modes=4)
+
+    assert pcc.converged
+    assert cos.converged
+    assert pcc.tip[0] > 10.0, f"expected PCC +X tip, got {pcc.tip}"
+    assert cos.tip[0] > 10.0, f"expected Cosserat +X tip, got {cos.tip}"
+
+
+def test_cosserat_per_notch_depths_and_radial_cut():
+    sec = SectionSpec(
+        radius_outer_mm=3.0,
+        radius_inner_mm=1.5,
+        wall_outer_mm=1.0,
+        wall_inner_mm=1.0,
+        notch_depth_outer_mm=4.5,
+        notch_depth_inner_mm=2.0,
+        notch_depths_outer_mm=[3.5 + 0.15 * i for i in range(10)],
+        notch_depths_inner_mm=[1.5 + 0.08 * i for i in range(10)],
+        notch_length_mm=5.0,
+        uncut_length_mm=5.0,
+        segments=10,
+        material=MaterialSpec.pla(),
+        inner_material=MaterialSpec.nitinol(),
+        cut_type="radial",
+    )
+    robot = RobotSpec(
+        sections=[sec],
+        rolls_deg=[0.0],
+        q_mm=[0.0],
+        push_pull_mm=[-2.5],
+        gravity_enabled=False,
+    )
+    res = evaluate_cosserat(robot, samples_per_notch=3)
+    assert res.converged
+    assert np.all(np.isfinite(res.centerline))
+    assert res.tip[0] > 1.0
+
+
+def test_pcc_stage_fits_planar_s_curve():
+    target = make_planar_s_curve(length_mm=140.0, bend_deg_1=35.0, bend_deg_2=-35.0)
+    init = initialize_robot_for_curve(
+        target.points_mm,
+        num_sections=2,
+        template_section=SectionSpec(
+            radius_outer_mm=3.0,
+            radius_inner_mm=1.5,
+            wall_outer_mm=1.0,
+            wall_inner_mm=1.0,
+            notch_depth_outer_mm=4.5,
+            notch_depth_inner_mm=2.0,
+            notch_length_mm=5.0,
+            uncut_length_mm=5.0,
+        ),
+    )
+    res = optimize_pcc(init, target.points_mm, optimize_lengths=True, optimize_depths=True)
+    assert res.metrics.rms_mm < 3.0
+    assert res.metrics.tip_error_mm < 4.0
+
+
+def test_cosserat_stage_refines_3d_curve_and_roundtrips_json(tmp_path):
+    target = make_spatial_3d_curve(length_mm=150.0)
+    init = initialize_robot_for_curve(
+        target.points_mm,
+        num_sections=2,
+        template_section=SectionSpec(
+            radius_outer_mm=3.0,
+            radius_inner_mm=1.5,
+            wall_outer_mm=1.0,
+            wall_inner_mm=1.0,
+            notch_depth_outer_mm=4.8,
+            notch_depth_inner_mm=2.1,
+            notch_length_mm=5.0,
+            uncut_length_mm=5.0,
+        ),
+    )
+    pcc_res = optimize_pcc(init, target.points_mm, optimize_lengths=True, optimize_depths=True)
+    assert pcc_res.metrics.rms_mm < 3.5
+
+    cos_res = optimize_cosserat(
+        pcc_res.robot,
+        target.points_mm,
+        profile_degree=1,
+        samples_per_notch=3,
+        curvature_modes=3,
+        torsion_modes=2,
+        max_nfev=25,
+        verbose=False,
+    )
+    assert cos_res.solve.converged
+    assert cos_res.metrics.rms_mm < 3.0
+    assert cos_res.metrics.tip_error_mm < 4.0
+
+    out_path = tmp_path / "robot.json"
+    cos_res.robot.save_json(out_path)
+    reloaded = RobotSpec.load_json(out_path)
+    assert len(reloaded.sections) == 2
+    assert np.allclose(reloaded.push_pull_mm, cos_res.robot.push_pull_mm)
+    assert reloaded.sections[0].notch_depths_outer_mm == cos_res.robot.sections[0].notch_depths_outer_mm
