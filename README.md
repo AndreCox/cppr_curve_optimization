@@ -12,7 +12,7 @@ The interactive notebook [`notebooks/cppr_curve_design.ipynb`](notebooks/cppr_cu
 4. **Stage 1: Fast PCC Initialization** — Optimize section actuations `q`, roll angles, section pitch lengths, and uniform notch depths under the Piecewise-Constant Curvature (PCC) kinematic model.
 5. **Stage 2: 3D Cosserat Rod Refinement** — Refine push/pull actuations `Δa`, roll angles, and smooth per-notch depth schedules (`g_o[i]`, `g_i[i]`) using the warm-started 3D Cosserat rod solver (`cppr-core::models::cosserat`) with `rayon` parallelism.
 6. **Inspect Notch Schedule & Actuation Sweep** — Plot per-notch cut depths and verify the Cosserat deployment sweep from 0% to 100% actuation.
-7. **Export Final Robot Design** — Save the optimized multi-section geometry, notch depth arrays, rolls, and actuations to JSON.
+7. **Export Final Robot Design** — Save the optimized multi-section geometry, notch depth arrays, rolls, and actuations to a CPPR Studio-compatible `.cppr.json` project file (`RobotSpec.save_json()`).
 
 ## Setup
 

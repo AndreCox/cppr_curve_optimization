@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 
 from cppr_curve_optimization import (
@@ -130,9 +132,30 @@ def test_cosserat_stage_refines_3d_curve_and_roundtrips_json(tmp_path):
     assert cos_res.metrics.rms_mm < 3.0
     assert cos_res.metrics.tip_error_mm < 4.0
 
-    out_path = tmp_path / "robot.json"
-    cos_res.robot.save_json(out_path)
+    out_path = tmp_path / "robot.cppr.json"
+    cos_res.robot.save_json(out_path, name="Test Spiral")
+    raw = json.loads(out_path.read_text(encoding="utf-8"))
+    assert raw["version"] == 1
+    assert raw["name"] == "Test Spiral"
+    assert len(raw["segments"]) == 2
+    assert raw["segments"][0]["shape"]["kind"] == "waypoints"
+    assert len(raw["segments"][0]["shape"]["waypoints"]) == 8
+    assert raw["segments"][0]["outerTube"]["od"] == 6.0
+    assert raw["segments"][0]["customNotches"]["gOuter"] == cos_res.robot.sections[0].notch_depths_outer_mm
+    assert raw["segments"][0]["customNotches"]["qDesign"] == cos_res.robot.push_pull_mm[0]
+
     reloaded = RobotSpec.load_json(out_path)
     assert len(reloaded.sections) == 2
     assert np.allclose(reloaded.push_pull_mm, cos_res.robot.push_pull_mm)
+    assert np.allclose(reloaded.rolls_deg, cos_res.robot.rolls_deg)
     assert reloaded.sections[0].notch_depths_outer_mm == cos_res.robot.sections[0].notch_depths_outer_mm
+    assert reloaded.sections[0].notch_depths_inner_mm == cos_res.robot.sections[0].notch_depths_inner_mm
+
+    orig_eval = evaluate_cosserat(cos_res.robot, samples_per_notch=3, curvature_modes=3, torsion_modes=2)
+    re_eval = evaluate_cosserat(reloaded, samples_per_notch=3, curvature_modes=3, torsion_modes=2)
+    assert np.allclose(re_eval.tip, orig_eval.tip, atol=1e-6)
+    assert np.allclose(re_eval.tip, cos_res.solve.tip, atol=0.05)
+
+    # Legacy RobotSpec dictionary format continues to deserialize cleanly.
+    legacy = RobotSpec.from_dict(cos_res.robot.to_dict())
+    assert np.allclose(legacy.push_pull_mm, cos_res.robot.push_pull_mm)
