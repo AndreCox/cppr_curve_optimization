@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from cppr_curve_optimization import _core
+import cppr_core
 from cppr_curve_optimization.curves import resample_arclength
 from cppr_curve_optimization.design import RobotSpec
 
@@ -41,7 +41,7 @@ class CurveFitMetrics:
 
 def evaluate_pcc(robot: RobotSpec) -> SolveResult:
     """Evaluates the Piecewise-Constant Curvature (PCC) model from ``cppr-core``."""
-    raw = _core.solve_pcc(
+    raw = cppr_core.solve_pcc(
         [s.to_core_dict() for s in robot.sections],
         list(robot.rolls_deg),
         list(robot.q_mm),
@@ -64,7 +64,7 @@ def evaluate_pcc(robot: RobotSpec) -> SolveResult:
 
 def evaluate_cosserat(
     robot: RobotSpec,
-    session: _core.CosseratSession | None = None,
+    session: cppr_core.CosseratSession | None = None,
     *,
     samples_per_notch: int = 4,
     curvature_modes: int = 3,
@@ -94,7 +94,7 @@ def evaluate_cosserat(
             tip_load_world=tip_load,
         )
     else:
-        raw = _core.solve_cosserat(
+        raw = cppr_core.solve_cosserat(
             sec_dicts,
             rolls,
             pp,

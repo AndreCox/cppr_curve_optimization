@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.optimize import least_squares
 
-from cppr_curve_optimization import _core
+import cppr_core
 from cppr_curve_optimization.curves import analyze_curve, resample_arclength
 from cppr_curve_optimization.design import BasePoseSpec, MaterialSpec, RobotSpec, SectionSpec
 from cppr_curve_optimization.solver import (
@@ -86,7 +86,7 @@ def initialize_robot_for_curve(
 
     sections: list[SectionSpec] = []
     q_init: list[float] = []
-    y_outer, y_inner = _core.pcc_neutral_axes(
+    y_outer, y_inner = cppr_core.pcc_neutral_axes(
         base_sec.radius_outer_mm,
         base_sec.radius_inner_mm,
         base_sec.wall_outer_mm,
@@ -305,7 +305,7 @@ def optimize_cosserat(
     work = robot.clone()
     n_sec = len(work.sections)
 
-    session = _core.CosseratSession(
+    session = cppr_core.CosseratSession(
         samples_per_notch=samples_per_notch,
         curvature_modes=curvature_modes,
         torsion_modes=torsion_modes,

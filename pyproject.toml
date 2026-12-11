@@ -5,6 +5,7 @@ description = "Multi-section CPPR robot design optimization to fit user-defined 
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "cppr-core",
     "numpy>=1.26",
     "scipy>=1.11",
     "matplotlib>=3.8",
@@ -20,10 +21,11 @@ dev = [
 ]
 
 [build-system]
-requires = ["maturin>=1.0"]
-build-backend = "maturin"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
-[tool.maturin]
-python-source = "python"
-module-name = "cppr_curve_optimization._core"
-features = ["extension-module"]
+[tool.hatch.build.targets.wheel]
+packages = ["python/cppr_curve_optimization"]
+
+[tool.uv.sources]
+cppr-core = { path = "crates/cppr-core" }

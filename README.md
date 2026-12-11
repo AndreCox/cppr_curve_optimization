@@ -32,8 +32,7 @@ uv run jupyter lab notebooks/cppr_curve_design.ipynb
 
 ## Architecture
 
-- `crates/cppr-core/` — Git submodule of [`AndreCox/cppr-core`](https://github.com/AndreCox/cppr-core) containing the PCC (`models::pcc`) and 3D Cosserat (`models::cosserat`) solvers.
-- `src/lib.rs` — Thin PyO3 bridge exposing `solve_pcc`, `solve_cosserat`, `CosseratSession`, and `pcc_neutral_axes`.
+- `crates/cppr-core/` — Git submodule of [`AndreCox/cppr-core`](https://github.com/AndreCox/cppr-core) containing the PCC (`models::pcc`) and 3D Cosserat (`models::cosserat`) solvers along with the optional `cppr_core` PyO3 extension module.
 - `python/cppr_curve_optimization/` — Python modules for curve handling (`curves.py`), robot design specs (`design.py`), solver wrappers & metrics (`solver.py`), multi-stage TRF optimization (`optimizer.py`), and 3D plotting (`plotting.py`).
 - `notebooks/cppr_curve_design.ipynb` — Step-by-step interactive design notebook.
 
