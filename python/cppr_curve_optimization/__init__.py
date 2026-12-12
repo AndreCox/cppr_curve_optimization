@@ -12,7 +12,14 @@ from cppr_curve_optimization.curves import (
     parametric_curve,
     resample_arclength,
 )
-from cppr_curve_optimization.design import BasePoseSpec, MaterialSpec, RobotSpec, SectionSpec
+from cppr_curve_optimization.design import (
+    BasePoseSpec,
+    MaterialSpec,
+    RobotSpec,
+    SectionSpec,
+    TubeSpec,
+    sections_from_stacked_tubes,
+)
 from cppr_curve_optimization.optimizer import (
     OptimizationResult,
     coeffs_from_depths,
@@ -45,6 +52,7 @@ __all__ = [
     "RobotSpec",
     "SectionSpec",
     "SolveResult",
+    "TubeSpec",
     "align_curve_to_robot_frame",
     "analyze_curve",
     "coeffs_from_depths",
@@ -65,4 +73,5 @@ __all__ = [
     "plot_notch_profiles",
     "plot_target_curve",
     "resample_arclength",
+    "sections_from_stacked_tubes",
 ]

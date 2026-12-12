@@ -141,8 +141,20 @@ def plot_notch_profiles(robot: RobotSpec):
         outer = sec.effective_outer_depths()
         inner = sec.effective_inner_depths()
         w = 0.36
-        ax.bar(idx - w / 2, outer, width=w, color="#1f77b4", label="Outer tube g_o (mm)")
-        ax.bar(idx + w / 2, inner, width=w, color="#ff7f0e", label="Inner tube g_i (mm)")
+        ax.bar(
+            idx - w / 2,
+            outer,
+            width=w,
+            color="#1f77b4",
+            label=f"Outer Ø{2 * sec.radius_outer_mm:.2f} mm (mm)",
+        )
+        ax.bar(
+            idx + w / 2,
+            inner,
+            width=w,
+            color="#ff7f0e",
+            label=f"Inner Ø{2 * sec.radius_inner_mm:.2f} mm (mm)",
+        )
         ax.set_xlabel("Notch index (proximal → distal)")
         ax.set_ylabel("Notch depth (mm)")
         ax.set_title(

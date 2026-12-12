@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 
 import numpy as np
+import pytest
 
 from cppr_curve_optimization import (
     MaterialSpec,
     RobotSpec,
     SectionSpec,
+    TubeSpec,
     evaluate_cosserat,
     evaluate_pcc,
     initialize_robot_for_curve,
@@ -17,6 +19,7 @@ from cppr_curve_optimization import (
     make_spatial_3d_curve,
     optimize_cosserat,
     optimize_pcc,
+    sections_from_stacked_tubes,
 )
 
 
@@ -159,3 +162,69 @@ def test_cosserat_stage_refines_3d_curve_and_roundtrips_json(tmp_path):
     # Legacy RobotSpec dictionary format continues to deserialize cleanly.
     legacy = RobotSpec.from_dict(cos_res.robot.to_dict())
     assert np.allclose(legacy.push_pull_mm, cos_res.robot.push_pull_mm)
+
+
+def test_stacked_telescoping_tubes_and_per_section_optimization(tmp_path):
+    stacked = [
+        "5.994x0.254x5.486",
+        "5.001x0.239x4.523",
+        "6.900x0.230x6.440",
+        "8.000x0.328x7.344",
+    ]
+    sections = sections_from_stacked_tubes(
+        stacked,
+        notch_depth_frac_outer=0.75,
+        notch_depth_frac_inner=0.70,
+        material=MaterialSpec.pla(),
+    )
+    assert len(sections) == 2
+    # Proximal section: 8.000 outer, 6.900 inner
+    assert np.isclose(2.0 * sections[0].radius_outer_mm, 8.000)
+    assert np.isclose(sections[0].wall_outer_mm, 0.328)
+    assert np.isclose(2.0 * sections[0].radius_inner_mm, 6.900)
+    assert np.isclose(sections[0].wall_inner_mm, 0.230)
+    # Distal section: 5.994 outer, 5.001 inner
+    assert np.isclose(2.0 * sections[1].radius_outer_mm, 5.994)
+    assert np.isclose(sections[1].wall_outer_mm, 0.254)
+    assert np.isclose(2.0 * sections[1].radius_inner_mm, 5.001)
+    assert np.isclose(sections[1].wall_inner_mm, 0.239)
+
+    with pytest.raises(ValueError, match="interferes|does not fit"):
+        sections_from_stacked_tubes(["6.0x0.5x5.0", "5.5x0.5x4.5"])
+
+    target = make_spatial_3d_curve(length_mm=150.0)
+    init = initialize_robot_for_curve(
+        target.points_mm,
+        template_sections=sections,
+    )
+    assert np.isclose(2.0 * init.sections[0].radius_outer_mm, 8.000)
+    assert np.isclose(2.0 * init.sections[1].radius_outer_mm, 5.994)
+
+    pcc_res = optimize_pcc(init, target.points_mm, optimize_lengths=True, optimize_depths=True)
+    assert pcc_res.metrics.rms_mm < 3.0
+
+    cos_res = optimize_cosserat(
+        pcc_res.robot,
+        target.points_mm,
+        profile_degree=1,
+        samples_per_notch=3,
+        curvature_modes=3,
+        torsion_modes=2,
+        max_nfev=25,
+        verbose=False,
+    )
+    assert cos_res.solve.converged
+    assert cos_res.metrics.rms_mm < 3.0
+
+    out_path = tmp_path / "stacked_robot.cppr.json"
+    cos_res.robot.save_json(out_path, name="Stacked 4-Tube Spiral")
+    raw = json.loads(out_path.read_text(encoding="utf-8"))
+    assert np.isclose(raw["segments"][0]["outerTube"]["od"], 8.000)
+    assert np.isclose(raw["segments"][0]["innerTube"]["od"], 6.900)
+    assert np.isclose(raw["segments"][1]["outerTube"]["od"], 5.994)
+    assert np.isclose(raw["segments"][1]["innerTube"]["od"], 5.001)
+
+    reloaded = RobotSpec.load_json(out_path)
+    orig_eval = evaluate_cosserat(cos_res.robot, samples_per_notch=3, curvature_modes=3, torsion_modes=2)
+    re_eval = evaluate_cosserat(reloaded, samples_per_notch=3, curvature_modes=3, torsion_modes=2)
+    assert np.allclose(re_eval.tip, orig_eval.tip, atol=1e-6)

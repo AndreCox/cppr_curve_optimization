@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Sequence
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -75,27 +76,42 @@ def _depth_bounds(sec: SectionSpec) -> tuple[tuple[float, float], tuple[float, f
 
 def initialize_robot_for_curve(
     target_mm: np.ndarray,
-    num_sections: int = 2,
+    num_sections: int | None = None,
     template_section: SectionSpec | None = None,
+    template_sections: Sequence[SectionSpec] | None = None,
     segments_per_section: int | None = None,
     gravity_enabled: bool = False,
 ) -> RobotSpec:
     """Seeds a multi-section CPPR robot whose arc length, rolls, and actuations match ``target_mm``."""
-    base_sec = template_section or SectionSpec()
+    if template_sections is not None:
+        templates = list(template_sections)
+        if not templates:
+            raise ValueError("template_sections cannot be empty")
+        if num_sections is None:
+            num_sections = len(templates)
+        elif len(templates) != num_sections:
+            raise ValueError(
+                f"template_sections length ({len(templates)}) != num_sections ({num_sections})"
+            )
+    else:
+        num_sections = 2 if num_sections is None else int(num_sections)
+        templates = [template_section or SectionSpec()] * num_sections
+
     analysis = analyze_curve(target_mm, num_sections=num_sections)
 
     sections: list[SectionSpec] = []
     q_init: list[float] = []
-    y_outer, y_inner = cppr_core.pcc_neutral_axes(
-        base_sec.radius_outer_mm,
-        base_sec.radius_inner_mm,
-        base_sec.wall_outer_mm,
-        base_sec.wall_inner_mm,
-        base_sec.notch_depth_outer_mm,
-        base_sec.notch_depth_inner_mm,
-    )
 
     for i in range(num_sections):
+        base_sec = templates[i]
+        y_outer, y_inner = cppr_core.pcc_neutral_axes(
+            base_sec.radius_outer_mm,
+            base_sec.radius_inner_mm,
+            base_sec.wall_outer_mm,
+            base_sec.wall_inner_mm,
+            base_sec.notch_depth_outer_mm,
+            base_sec.notch_depth_inner_mm,
+        )
         sec_len = analysis.section_lengths_mm[i]
         pitch_target = base_sec.notch_length_mm + base_sec.uncut_length_mm
         segs = segments_per_section or max(4, min(16, round(sec_len / max(pitch_target, 1.0))))

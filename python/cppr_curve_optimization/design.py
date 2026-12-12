@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -313,6 +313,57 @@ class BasePoseSpec:
 
 
 @dataclass
+class TubeSpec:
+    """Concentric tube dimensions (OD x Wall x ID in millimetres)."""
+
+    od_mm: float
+    wall_mm: float
+    id_mm: float | None = None
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        self.od_mm = float(self.od_mm)
+        self.wall_mm = float(self.wall_mm)
+        if self.od_mm <= 0.0:
+            raise ValueError(f"Tube OD must be positive, got {self.od_mm}")
+        if self.wall_mm <= 0.0:
+            raise ValueError(f"Tube wall thickness must be positive, got {self.wall_mm}")
+        expected_id = self.od_mm - 2.0 * self.wall_mm
+        if expected_id <= 0.0:
+            raise ValueError(
+                f"Tube wall ({self.wall_mm} mm) leaves non-positive ID ({expected_id:.4f} mm)"
+            )
+        if self.id_mm is None:
+            self.id_mm = expected_id
+        else:
+            self.id_mm = float(self.id_mm)
+            if abs(self.id_mm - expected_id) > 0.02:
+                raise ValueError(
+                    f"Inconsistent tube dimensions: OD={self.od_mm} - 2*wall={expected_id:.4f}, "
+                    f"but id_mm={self.id_mm}"
+                )
+
+    @property
+    def radius_mm(self) -> float:
+        return 0.5 * self.od_mm
+
+    @classmethod
+    def parse(cls, spec: str, *, name: str = "") -> "TubeSpec":
+        """Parses ``'ODxWallxID'`` (or ``'ODxWall'``) in millimetres."""
+        parts = [p.strip() for p in spec.lower().split("x") if p.strip()]
+        if len(parts) == 2:
+            return cls(od_mm=float(parts[0]), wall_mm=float(parts[1]), name=name)
+        if len(parts) == 3:
+            return cls(
+                od_mm=float(parts[0]),
+                wall_mm=float(parts[1]),
+                id_mm=float(parts[2]),
+                name=name,
+            )
+        raise ValueError(f"Expected 'ODxWallxID' or 'ODxWall', got {spec!r}")
+
+
+@dataclass
 class SectionSpec:
     """One notched two-tube CPPR section (lengths in millimetres)."""
 
@@ -331,6 +382,46 @@ class SectionSpec:
     material: MaterialSpec = field(default_factory=MaterialSpec.pla)
     inner_material: MaterialSpec | None = None
     cut_type: str = "chord"
+
+    @classmethod
+    def from_tubes(
+        cls,
+        outer: TubeSpec,
+        inner: TubeSpec,
+        *,
+        notch_depth_frac_outer: float = 0.75,
+        notch_depth_frac_inner: float = 0.70,
+        notch_length_mm: float = 5.0,
+        uncut_length_mm: float = 5.0,
+        segments: int = 8,
+        end_effector_mm: float = 0.0,
+        material: MaterialSpec | None = None,
+        inner_material: MaterialSpec | None = None,
+        cut_type: str = "chord",
+    ) -> "SectionSpec":
+        """Creates a two-tube CPPR section from outer and inner ``TubeSpec`` dimensions."""
+        assert outer.id_mm is not None
+        radial_clearance = 0.5 * (outer.id_mm - inner.od_mm)
+        if radial_clearance <= 0.0:
+            raise ValueError(
+                f"Inner tube OD ({inner.od_mm:.3f} mm) does not fit inside outer tube ID "
+                f"({outer.id_mm:.3f} mm); radial clearance = {radial_clearance:.4f} mm"
+            )
+        return cls(
+            radius_outer_mm=outer.radius_mm,
+            radius_inner_mm=inner.radius_mm,
+            wall_outer_mm=outer.wall_mm,
+            wall_inner_mm=inner.wall_mm,
+            notch_depth_outer_mm=float(notch_depth_frac_outer * outer.od_mm),
+            notch_depth_inner_mm=float(notch_depth_frac_inner * inner.od_mm),
+            notch_length_mm=float(notch_length_mm),
+            uncut_length_mm=float(uncut_length_mm),
+            segments=int(segments),
+            end_effector_mm=float(end_effector_mm),
+            material=material if material is not None else MaterialSpec.pla(),
+            inner_material=inner_material,
+            cut_type=str(cut_type),
+        )
 
     @property
     def pitch_mm(self) -> float:
@@ -384,6 +475,39 @@ class SectionSpec:
             ),
             "cut_type": str(self.cut_type),
         }
+
+
+def sections_from_stacked_tubes(
+    tubes: Sequence[TubeSpec | str],
+    *,
+    sort_outer_to_inner: bool = True,
+    **section_kwargs: Any,
+) -> list[SectionSpec]:
+    """Builds telescoping CPPR section pairs from a stack of concentric tubes.
+
+    When ``sort_outer_to_inner`` is True, tubes are ordered from largest OD (proximal
+    section outer tube) to smallest OD (distal section inner tube), validating positive
+    radial clearance across every consecutive tube pair.
+    """
+    parsed = [t if isinstance(t, TubeSpec) else TubeSpec.parse(t) for t in tubes]
+    if len(parsed) < 2 or len(parsed) % 2 != 0:
+        raise ValueError(
+            f"Expected an even number (>= 2) of stacked tubes, got {len(parsed)}"
+        )
+    ordered = sorted(parsed, key=lambda t: t.od_mm, reverse=True) if sort_outer_to_inner else parsed
+    for k in range(1, len(ordered)):
+        outer_id = ordered[k - 1].id_mm
+        assert outer_id is not None
+        radial_clearance = 0.5 * (outer_id - ordered[k].od_mm)
+        if radial_clearance <= 0.0:
+            raise ValueError(
+                f"Tube {k} (OD={ordered[k].od_mm:.3f} mm) interferes with tube {k - 1} "
+                f"(ID={outer_id:.3f} mm); radial clearance = {radial_clearance:.4f} mm"
+            )
+    return [
+        SectionSpec.from_tubes(ordered[2 * i], ordered[2 * i + 1], **section_kwargs)
+        for i in range(len(ordered) // 2)
+    ]
 
 
 @dataclass
