@@ -67,11 +67,74 @@ def coeffs_from_depths(depths: list[float], degree: int) -> list[float]:
     return [mean, c1, c2]
 
 
-def _depth_bounds(sec: SectionSpec) -> tuple[tuple[float, float], tuple[float, float]]:
+def _depth_bounds(
+    sec: SectionSpec,
+    *,
+    min_depth_frac: float = 0.10,
+    max_depth_frac: float = 0.88,
+    min_backbone_mm: float = 0.35,
+) -> tuple[tuple[float, float], tuple[float, float]]:
     """Safe manufacturing bounds for outer and inner notch depths (mm)."""
     d_outer = 2.0 * sec.radius_outer_mm
     d_inner = 2.0 * sec.radius_inner_mm
-    return (0.20 * d_outer, 0.85 * d_outer), (0.15 * d_inner, 0.85 * d_inner)
+    lo_o = min_depth_frac * d_outer
+    lo_i = min_depth_frac * d_inner
+    hi_o = min(max_depth_frac * d_outer, max(lo_o + 0.1, d_outer - min_backbone_mm))
+    hi_i = min(max_depth_frac * d_inner, max(lo_i + 0.1, d_inner - min_backbone_mm))
+    return (lo_o, hi_o), (lo_i, hi_i)
+
+
+def seed_depths_from_curve(
+    robot: RobotSpec,
+    target_mm: np.ndarray,
+    *,
+    lo_frac: float = 0.45,
+    hi_frac: float = 0.86,
+    min_depth_frac: float = 0.10,
+    max_depth_frac: float = 0.88,
+    min_backbone_mm: float = 0.35,
+) -> RobotSpec:
+    """Seeds variable notch depths proportional to the target curve's local curvature."""
+    pts, s, _ = resample_arclength(target_mm, n_samples=160)
+    dp = np.gradient(pts, s, axis=0)
+    tangents = dp / np.maximum(np.linalg.norm(dp, axis=1, keepdims=True), 1e-9)
+    kappa = np.linalg.norm(np.gradient(tangents, s, axis=0), axis=1)
+    win = np.ones(9) / 9.0
+    kappa = np.convolve(np.pad(kappa, 4, mode="edge"), win, mode="valid")
+
+    out = robot.clone()
+    s_cursor = 0.0
+    for sec in out.sections:
+        span = sec.notched_span_mm
+        s_notches = np.linspace(
+            s_cursor + 0.5 * sec.pitch_mm,
+            s_cursor + span - 0.5 * sec.pitch_mm,
+            sec.segments,
+        )
+        k_n = np.interp(s_notches, s, kappa)
+        k_lo, k_hi = float(np.min(k_n)), float(np.max(k_n))
+        if k_hi - k_lo > 1e-4:
+            weights = np.sqrt((k_n - k_lo) / (k_hi - k_lo))
+        else:
+            weights = np.full(sec.segments, 0.5)
+
+        (lo_o, hi_o), (lo_i, hi_i) = _depth_bounds(
+            sec,
+            min_depth_frac=min_depth_frac,
+            max_depth_frac=max_depth_frac,
+            min_backbone_mm=min_backbone_mm,
+        )
+        od_o = 2.0 * sec.radius_outer_mm
+        od_i = 2.0 * sec.radius_inner_mm
+        frac = lo_frac + (hi_frac - lo_frac) * weights
+        d_o = [float(np.clip(f * od_o, lo_o, hi_o)) for f in frac]
+        d_i = [float(np.clip(f * od_i, lo_i, hi_i)) for f in frac]
+        sec.notch_depths_outer_mm = d_o
+        sec.notch_depths_inner_mm = d_i
+        sec.notch_depth_outer_mm = float(np.mean(d_o))
+        sec.notch_depth_inner_mm = float(np.mean(d_i))
+        s_cursor += span
+    return out
 
 
 def initialize_robot_for_curve(
@@ -150,19 +213,19 @@ def initialize_robot_for_curve(
     )
 
 
-def optimize_pcc(
+def _run_single_pcc(
     robot: RobotSpec,
     target_mm: np.ndarray,
     *,
-    optimize_rolls: bool = True,
-    optimize_lengths: bool = True,
-    optimize_depths: bool = True,
-    optimize_base: bool = False,
-    n_sample_points: int = 60,
-    tip_weight: float = 1.5,
-    max_nfev: int = 250,
+    optimize_rolls: bool,
+    optimize_lengths: bool,
+    optimize_depths: bool,
+    optimize_base: bool,
+    n_sample_points: int,
+    tip_weight: float,
+    max_nfev: int,
 ) -> OptimizationResult:
-    """Stage 1: Fast PCC multi-section optimization over actuations, rolls, lengths, and depths."""
+    """Runs one TRF pass of PCC multi-section optimization."""
     target_resampled, _, _ = resample_arclength(target_mm, n_samples=n_sample_points)
     work = robot.clone()
     n_sec = len(work.sections)
@@ -185,9 +248,9 @@ def optimize_pcc(
             lb.append(-180.0)
             ub.append(180.0)
 
-    # 3. Section pitch scale (adjusts notch_length & uncut_length proportionally)
+    # 3. Section pitch scale (adjusts notch_length & uncut_length proportionally in PCC)
     if optimize_lengths:
-        for i in range(n_sec):
+        for _ in range(n_sec):
             x0.append(1.0)
             lb.append(0.5)
             ub.append(1.8)
@@ -293,33 +356,127 @@ def optimize_pcc(
     )
 
 
+def _resegment_section(sec: SectionSpec, new_segments: int) -> None:
+    """Updates ``sec.segments`` while preserving total span and notch/uncut ratio."""
+    span = sec.notched_span_mm
+    ratio = sec.notch_length_mm / max(sec.pitch_mm, 1e-6)
+    sec.segments = int(new_segments)
+    pitch = span / max(sec.segments, 1)
+    sec.notch_length_mm = float(np.clip(pitch * ratio, 0.5, 45.0))
+    sec.uncut_length_mm = float(np.clip(pitch - sec.notch_length_mm, 0.5, 45.0))
+    sec.notch_depths_outer_mm = None
+    sec.notch_depths_inner_mm = None
+
+
+def optimize_pcc(
+    robot: RobotSpec,
+    target_mm: np.ndarray,
+    *,
+    optimize_rolls: bool = True,
+    optimize_lengths: bool = True,
+    optimize_depths: bool = True,
+    optimize_segments: bool = False,
+    segment_candidates: Sequence[int] | None = None,
+    optimize_base: bool = False,
+    multi_start: bool = False,
+    n_sample_points: int = 60,
+    tip_weight: float = 1.5,
+    max_nfev: int = 250,
+) -> OptimizationResult:
+    """Stage 1: Fast PCC multi-section optimization over actuations, rolls, lengths, depths, and optional segments."""
+    kwargs = dict(
+        optimize_rolls=optimize_rolls,
+        optimize_lengths=optimize_lengths,
+        optimize_depths=optimize_depths,
+        optimize_base=optimize_base,
+        n_sample_points=n_sample_points,
+        tip_weight=tip_weight,
+        max_nfev=max_nfev,
+    )
+    best = _run_single_pcc(robot, target_mm, **kwargs)
+    total_nfev = best.nfev
+    if multi_start and len(robot.sections) == 2 and optimize_lengths:
+        _, _, total_length = resample_arclength(target_mm, n_samples=n_sample_points)
+        for frac in (0.40, 0.55, 0.65):
+            seed = robot.clone()
+            for i, span in enumerate((total_length * frac, total_length * (1.0 - frac))):
+                sec = seed.sections[i]
+                pitch = span / max(sec.segments, 1)
+                ratio = sec.notch_length_mm / max(sec.pitch_mm, 1e-6)
+                sec.notch_length_mm = float(np.clip(pitch * ratio, 0.5, 45.0))
+                sec.uncut_length_mm = float(np.clip(pitch - sec.notch_length_mm, 0.5, 45.0))
+            cand = _run_single_pcc(seed, target_mm, **kwargs)
+            total_nfev += cand.nfev
+            if cand.metrics.rms_mm < best.metrics.rms_mm:
+                best = cand
+
+    if optimize_segments:
+        for sec_idx in range(len(best.robot.sections)):
+            cur_segs = best.robot.sections[sec_idx].segments
+            if segment_candidates is not None:
+                cands = sorted({int(s) for s in segment_candidates if int(s) >= 2})
+            else:
+                cands = sorted({max(4, min(20, cur_segs + d)) for d in (-4, -2, 0, 2, 4)})
+            for seg_count in cands:
+                if seg_count == cur_segs:
+                    continue
+                trial_robot = best.robot.clone()
+                _resegment_section(trial_robot.sections[sec_idx], seg_count)
+                cand = _run_single_pcc(trial_robot, target_mm, **kwargs)
+                total_nfev += cand.nfev
+                if cand.metrics.rms_mm + 1e-3 < best.metrics.rms_mm:
+                    best = cand
+                    cur_segs = seg_count
+
+    best.nfev = total_nfev
+    return best
+
+
 def optimize_cosserat(
     robot: RobotSpec,
     target_mm: np.ndarray,
     *,
-    profile_degree: int = 1,
+    profile_degree: int | str | None = "per_notch",
     optimize_rolls: bool = True,
+    optimize_lengths: bool = True,
     optimize_depths: bool = True,
     optimize_base: bool = False,
+    seed_depths_from_curvature: bool = False,
+    min_depth_frac: float = 0.25,
+    max_depth_frac: float = 0.85,
+    min_backbone_mm: float = 0.35,
     n_sample_points: int = 60,
-    samples_per_notch: int = 3,
-    curvature_modes: int = 3,
+    samples_per_notch: int = 4,
+    curvature_modes: int = 4,
     torsion_modes: int = 2,
     planar: bool = False,
     centroid_scale: float = 1.0,
     tip_weight: float = 1.5,
-    depth_reg: float = 0.1,
-    max_nfev: int = 35,
-    max_push_pull_fraction: float = 0.5,
+    depth_reg: float = 0.05,
+    max_nfev: int = 40,
+    max_push_pull_fraction: float = 0.55,
     verbose: bool = True,
 ) -> OptimizationResult:
-    """Stage 2: 3D Cosserat rod refinement with optional tapered per-notch depth profiles."""
-    if profile_degree < 0 or profile_degree > 2:
-        raise ValueError("profile_degree must be 0 (uniform), 1 (linear), or 2 (quadratic)")
+    """Stage 2: 3D Cosserat rod refinement with per-notch or polynomial depth profiles."""
+    per_notch = profile_degree is None or profile_degree == "per_notch"
+    if not per_notch and (not isinstance(profile_degree, int) or profile_degree < 0 or profile_degree > 2):
+        raise ValueError(
+            "profile_degree must be 'per_notch' (or None), 0 (uniform), 1 (linear), or 2 (quadratic)"
+        )
 
     target_resampled, _, _ = resample_arclength(target_mm, n_samples=n_sample_points)
     work = robot.clone()
+    if seed_depths_from_curvature and optimize_depths and (per_notch or int(profile_degree) >= 1):
+        work = seed_depths_from_curve(
+            work,
+            target_mm,
+            min_depth_frac=min_depth_frac,
+            max_depth_frac=max_depth_frac,
+            min_backbone_mm=min_backbone_mm,
+        )
     n_sec = len(work.sections)
+    orig_notch = [s.notch_length_mm for s in work.sections]
+    orig_uncut = [s.uncut_length_mm for s in work.sections]
 
     session = cppr_core.CosseratSession(
         samples_per_notch=samples_per_notch,
@@ -328,7 +485,7 @@ def optimize_cosserat(
         planar=planar,
         centroid_scale=centroid_scale,
         max_iterations=80,
-        residual_tolerance=1e-6,
+        residual_tolerance=1e-7,
         max_push_pull_fraction=max_push_pull_fraction,
     )
 
@@ -350,32 +507,65 @@ def optimize_cosserat(
             lb.append(-180.0)
             ub.append(180.0)
 
-    # 3. Smooth per-notch depth profile coefficients (outer & inner)
+    # 3. Independent notch & uncut length scales per section (Cosserat models uncut-ring stiffness)
+    if optimize_lengths:
+        for _ in range(n_sec):
+            x0.append(1.0)
+            lb.append(0.45)
+            ub.append(1.8)
+            x0.append(1.0)
+            lb.append(0.45)
+            ub.append(1.8)
+
+    # 4. Smooth per-notch depth profile coefficients (outer & inner)
+    depth_bounds: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for sec in work.sections:
+        depth_bounds.append(
+            _depth_bounds(
+                sec,
+                min_depth_frac=min_depth_frac,
+                max_depth_frac=max_depth_frac,
+                min_backbone_mm=min_backbone_mm,
+            )
+        )
+
     if optimize_depths:
-        for sec in work.sections:
-            (lo_o, hi_o), (lo_i, hi_i) = _depth_bounds(sec)
-            c_o = coeffs_from_depths(sec.effective_outer_depths(), profile_degree)
-            c_i = coeffs_from_depths(sec.effective_inner_depths(), profile_degree)
-            half_o = 0.5 * (hi_o - lo_o)
-            half_i = 0.5 * (hi_i - lo_i)
+        for sec, ((lo_o, hi_o), (lo_i, hi_i)) in zip(work.sections, depth_bounds):
+            if per_notch:
+                for d in sec.effective_outer_depths():
+                    x0.append(float(np.clip(d, lo_o, hi_o)))
+                    lb.append(lo_o)
+                    ub.append(hi_o)
+                for d in sec.effective_inner_depths():
+                    x0.append(float(np.clip(d, lo_i, hi_i)))
+                    lb.append(lo_i)
+                    ub.append(hi_i)
+            else:
+                deg = int(profile_degree)
+                c_o = coeffs_from_depths(sec.effective_outer_depths(), deg)
+                c_i = coeffs_from_depths(sec.effective_inner_depths(), deg)
+                half_o = 0.5 * (hi_o - lo_o)
+                half_i = 0.5 * (hi_i - lo_i)
+                pad_o = 0.03 * (hi_o - lo_o) if deg >= 1 else 0.0
+                pad_i = 0.03 * (hi_i - lo_i) if deg >= 1 else 0.0
 
-            x0.append(float(np.clip(c_o[0], lo_o, hi_o)))
-            lb.append(lo_o)
-            ub.append(hi_o)
-            for c in c_o[1:]:
-                x0.append(float(np.clip(c, -half_o, half_o)))
-                lb.append(-half_o)
-                ub.append(half_o)
+                x0.append(float(np.clip(c_o[0], lo_o + pad_o, hi_o - pad_o)))
+                lb.append(lo_o)
+                ub.append(hi_o)
+                for c in c_o[1:]:
+                    x0.append(float(np.clip(c, -half_o, half_o)))
+                    lb.append(-half_o)
+                    ub.append(half_o)
 
-            x0.append(float(np.clip(c_i[0], lo_i, hi_i)))
-            lb.append(lo_i)
-            ub.append(hi_i)
-            for c in c_i[1:]:
-                x0.append(float(np.clip(c, -half_i, half_i)))
-                lb.append(-half_i)
-                ub.append(half_i)
+                x0.append(float(np.clip(c_i[0], lo_i + pad_i, hi_i - pad_i)))
+                lb.append(lo_i)
+                ub.append(hi_i)
+                for c in c_i[1:]:
+                    x0.append(float(np.clip(c, -half_i, half_i)))
+                    lb.append(-half_i)
+                    ub.append(half_i)
 
-    # 4. Optional base pose
+    # 5. Optional base pose
     if optimize_base:
         bp = work.base_pose
         for val, lo_b, hi_b in [
@@ -391,7 +581,7 @@ def optimize_cosserat(
             ub.append(hi_b)
 
     history: list[float] = []
-    n_coeffs = profile_degree + 1
+    n_coeffs = 0 if per_notch else int(profile_degree) + 1
 
     def unpack(x: np.ndarray) -> RobotSpec:
         cand = work.clone()
@@ -403,15 +593,28 @@ def optimize_cosserat(
             for i in range(n_sec):
                 cand.rolls_deg[i] = float(x[k])
                 k += 1
+        if optimize_lengths:
+            for i in range(n_sec):
+                scale_n = float(x[k])
+                scale_u = float(x[k + 1])
+                k += 2
+                cand.sections[i].notch_length_mm = float(np.clip(orig_notch[i] * scale_n, 0.5, 45.0))
+                cand.sections[i].uncut_length_mm = float(np.clip(orig_uncut[i] * scale_u, 0.5, 45.0))
         if optimize_depths:
-            for sec in cand.sections:
-                (lo_o, hi_o), (lo_i, hi_i) = _depth_bounds(sec)
-                c_o = x[k : k + n_coeffs]
-                k += n_coeffs
-                c_i = x[k : k + n_coeffs]
-                k += n_coeffs
-                d_o = depths_from_coeffs(sec.segments, c_o, lo_o, hi_o)
-                d_i = depths_from_coeffs(sec.segments, c_i, lo_i, hi_i)
+            for sec, ((lo_o, hi_o), (lo_i, hi_i)) in zip(cand.sections, depth_bounds):
+                if per_notch:
+                    n_seg = sec.segments
+                    d_o = [float(np.clip(v, lo_o, hi_o)) for v in x[k : k + n_seg]]
+                    k += n_seg
+                    d_i = [float(np.clip(v, lo_i, hi_i)) for v in x[k : k + n_seg]]
+                    k += n_seg
+                else:
+                    c_o = x[k : k + n_coeffs]
+                    k += n_coeffs
+                    c_i = x[k : k + n_coeffs]
+                    k += n_coeffs
+                    d_o = depths_from_coeffs(sec.segments, c_o, lo_o, hi_o)
+                    d_i = depths_from_coeffs(sec.segments, c_i, lo_i, hi_i)
                 sec.notch_depths_outer_mm = d_o
                 sec.notch_depths_inner_mm = d_i
                 sec.notch_depth_outer_mm = float(np.mean(d_o))
@@ -463,14 +666,15 @@ def optimize_cosserat(
         x0=np.asarray(x0, dtype=float),
         bounds=(np.asarray(lb, dtype=float), np.asarray(ub, dtype=float)),
         method="trf",
-        diff_step=1e-2,
-        ftol=1e-4,
-        xtol=1e-4,
+        x_scale="jac",
+        diff_step=5e-3,
+        ftol=1e-5,
+        xtol=1e-5,
         max_nfev=max_nfev,
     )
 
     best = unpack(opt.x)
-    # High-fidelity verification solve.
+    # High-fidelity cold verification solve (matches CPPR Studio tolerance & modes).
     verify_solve = evaluate_cosserat(
         best,
         samples_per_notch=max(6, samples_per_notch),
@@ -479,7 +683,7 @@ def optimize_cosserat(
         planar=planar,
         centroid_scale=centroid_scale,
         max_iterations=100,
-        residual_tolerance=1e-8,
+        residual_tolerance=1e-6,
         max_push_pull_fraction=max_push_pull_fraction,
     )
     metrics = compute_curve_metrics(verify_solve.centerline, target_mm)

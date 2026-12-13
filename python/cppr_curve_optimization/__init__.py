@@ -27,6 +27,7 @@ from cppr_curve_optimization.optimizer import (
     initialize_robot_for_curve,
     optimize_cosserat,
     optimize_pcc,
+    seed_depths_from_curve,
 )
 from cppr_curve_optimization.plotting import (
     plot_actuation_sweep,
@@ -74,4 +75,5 @@ __all__ = [
     "plot_target_curve",
     "resample_arclength",
     "sections_from_stacked_tubes",
+    "seed_depths_from_curve",
 ]

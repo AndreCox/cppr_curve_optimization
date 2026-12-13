@@ -71,10 +71,27 @@ def resample_arclength(
     return out, s_new, total
 
 
+def _match_xyz_columns(header_tokens: list[str]) -> tuple[int, int, int] | None:
+    def find_axis(axis: str) -> int | None:
+        for i, tok in enumerate(header_tokens):
+            clean = tok.strip().strip("\"'").lower()
+            if clean == axis or clean.startswith(f"{axis}_") or clean.startswith(f"{axis} ") or clean.startswith(f"{axis}(") or clean.startswith(f"{axis}[") or clean == f"{axis}mm":
+                return i
+        return None
+
+    ix, iy, iz = find_axis("x"), find_axis("y"), find_axis("z")
+    if ix is not None and iy is not None and iz is not None:
+        return ix, iy, iz
+    return None
+
+
 def load_csv_curve(path: str | Path, name: str | None = None) -> Curve:
-    """Loads a 3-column ``x, y, z`` CSV curve (millimetres), skipping headers if present."""
+    """Loads a 3D CSV curve (millimetres), auto-detecting ``x,y,z`` or ``s,x,y,z`` columns."""
     path = Path(path)
-    rows: list[list[float]] = []
+    raw_rows: list[list[float]] = []
+    col_indices: tuple[int, int, int] | None = None
+    checked_header = False
+
     for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -83,13 +100,29 @@ def load_csv_curve(path: str | Path, name: str | None = None) -> Curve:
         if len(parts) < 3:
             parts = stripped.split()
         try:
-            vals = [float(parts[0]), float(parts[1]), float(parts[2])]
-            rows.append(vals)
-        except (ValueError, IndexError):
+            vals = [float(p) for p in parts]
+            if len(vals) >= 3:
+                raw_rows.append(vals)
+            checked_header = True
+        except ValueError:
+            if not checked_header and len(parts) >= 3:
+                col_indices = _match_xyz_columns(parts)
+            checked_header = True
             continue
-    if len(rows) < 2:
+
+    if len(raw_rows) < 2:
         raise ValueError(f"Could not parse >=2 3D points from {path}")
-    return Curve(points_mm=np.asarray(rows, dtype=float), name=name or path.stem)
+
+    if col_indices is None:
+        n_cols = min(len(r) for r in raw_rows)
+        if n_cols >= 4 and all(raw_rows[k][0] >= raw_rows[k - 1][0] - 1e-12 for k in range(1, len(raw_rows))):
+            col_indices = (1, 2, 3)
+        else:
+            col_indices = (0, 1, 2)
+
+    ix, iy, iz = col_indices
+    pts = np.asarray([[r[ix], r[iy], r[iz]] for r in raw_rows], dtype=float)
+    return Curve(points_mm=pts, name=name or path.stem)
 
 
 def curve_from_waypoints(
@@ -204,7 +237,9 @@ def make_spatial_3d_curve(
     return Curve(points_mm=uniform, name=name)
 
 
-def align_curve_to_robot_frame(points_mm: np.ndarray) -> tuple[np.ndarray, dict[str, float]]:
+def align_curve_to_robot_frame(
+    points_mm: np.ndarray, *, tangent_window_mm: float = 8.0
+) -> tuple[np.ndarray, dict[str, float]]:
     """Computes a ``BasePose`` dict aligning ``+Z`` to the curve's start tangent.
 
     Returns ``(local_points_mm, base_pose_dict)`` where ``base_pose_dict`` maps
@@ -213,7 +248,12 @@ def align_curve_to_robot_frame(points_mm: np.ndarray) -> tuple[np.ndarray, dict[
     """
     pts = np.asarray(points_mm, dtype=float)
     start = pts[0]
-    tangent = pts[min(3, len(pts) - 1)] - start
+    s = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))))
+    if len(pts) > 4 and s[-1] > 1e-6:
+        win_idx = max(1, min(len(pts) - 1, int(np.searchsorted(s, min(tangent_window_mm, 0.05 * s[-1])))))
+    else:
+        win_idx = min(3, len(pts) - 1)
+    tangent = pts[win_idx] - start
     norm = float(np.linalg.norm(tangent))
     if norm < 1e-9:
         tangent = pts[-1] - start

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -12,9 +14,11 @@ from cppr_curve_optimization import (
     RobotSpec,
     SectionSpec,
     TubeSpec,
+    align_curve_to_robot_frame,
     evaluate_cosserat,
     evaluate_pcc,
     initialize_robot_for_curve,
+    load_csv_curve,
     make_planar_s_curve,
     make_spatial_3d_curve,
     optimize_cosserat,
@@ -228,3 +232,122 @@ def test_stacked_telescoping_tubes_and_per_section_optimization(tmp_path):
     orig_eval = evaluate_cosserat(cos_res.robot, samples_per_notch=3, curvature_modes=3, torsion_modes=2)
     re_eval = evaluate_cosserat(reloaded, samples_per_notch=3, curvature_modes=3, torsion_modes=2)
     assert np.allclose(re_eval.tip, orig_eval.tip, atol=1e-6)
+
+
+def test_load_4col_csv_and_fit_curve_3d(tmp_path):
+    csv_path = Path(__file__).resolve().parents[1] / "examples" / "curves" / "curve_3d.csv"
+    curve = load_csv_curve(csv_path)
+    assert len(curve.points_mm) == 400
+    assert abs(curve.length_mm - 157.5) < 0.5
+    assert np.allclose(curve.points_mm[0], [12.6034, 103.1726, 30.8981], atol=1e-3)
+
+    local_pts, _ = align_curve_to_robot_frame(curve.points_mm)
+    sections = sections_from_stacked_tubes(
+        [
+            "5.994x0.254x5.486",
+            "5.001x0.239x4.523",
+            "6.900x0.230x6.440",
+            "8.000x0.328x7.344",
+        ],
+        material=MaterialSpec.pla(),
+    )
+    init = initialize_robot_for_curve(
+        local_pts,
+        template_sections=sections,
+        segments_per_section=8,
+    )
+    pcc_res = optimize_pcc(
+        init,
+        local_pts,
+        optimize_lengths=True,
+        optimize_depths=True,
+        multi_start=True,
+    )
+    assert pcc_res.metrics.rms_mm < 2.5
+
+    cos_res = optimize_cosserat(
+        pcc_res.robot,
+        local_pts,
+        profile_degree=2,
+        optimize_lengths=True,
+        seed_depths_from_curvature=False,
+        min_depth_frac=0.25,
+        max_depth_frac=0.82,
+        depth_reg=0.15,
+        samples_per_notch=4,
+        curvature_modes=4,
+        torsion_modes=2,
+        max_push_pull_fraction=0.50,
+        max_nfev=35,
+        verbose=False,
+    )
+    assert cos_res.solve.converged
+    assert cos_res.metrics.rms_mm < 2.0
+    assert cos_res.metrics.tip_error_mm < 2.5
+
+    out_path = tmp_path / "curve_3d_fit.cppr.json"
+    cos_res.robot.save_json(out_path, name="curve_3d Fit")
+    reloaded = RobotSpec.load_json(out_path)
+    re_eval = evaluate_cosserat(
+        reloaded,
+        samples_per_notch=6,
+        curvature_modes=4,
+        torsion_modes=2,
+        max_iterations=80,
+        residual_tolerance=1e-8,
+        max_push_pull_fraction=0.95,
+    )
+    assert re_eval.converged
+    assert np.allclose(re_eval.tip, cos_res.solve.tip, atol=1e-4)
+
+
+def test_decoupled_lengths_segments_and_per_notch_depths():
+    target = make_spatial_3d_curve(length_mm=150.0)
+    init = initialize_robot_for_curve(
+        target.points_mm,
+        num_sections=2,
+        segments_per_section=8,
+        template_section=SectionSpec(
+            radius_outer_mm=3.0,
+            radius_inner_mm=1.5,
+            wall_outer_mm=1.0,
+            wall_inner_mm=1.0,
+            notch_depth_outer_mm=4.8,
+            notch_depth_inner_mm=2.1,
+            notch_length_mm=5.0,
+            uncut_length_mm=5.0,
+        ),
+    )
+    pcc_res = optimize_pcc(
+        init,
+        target.points_mm,
+        optimize_lengths=True,
+        optimize_depths=True,
+        optimize_segments=True,
+        segment_candidates=(6, 8, 10),
+    )
+    assert pcc_res.metrics.rms_mm < 3.0
+    assert all(sec.segments in (6, 8, 10) for sec in pcc_res.robot.sections)
+
+    cos_res = optimize_cosserat(
+        pcc_res.robot,
+        target.points_mm,
+        profile_degree="per_notch",
+        optimize_lengths=True,
+        depth_reg=0.10,
+        samples_per_notch=3,
+        curvature_modes=3,
+        torsion_modes=2,
+        max_nfev=25,
+        verbose=False,
+    )
+    assert cos_res.solve.converged
+    assert cos_res.metrics.rms_mm < 2.5
+    for sec in cos_res.robot.sections:
+        assert sec.notch_depths_outer_mm is not None
+        assert sec.notch_depths_inner_mm is not None
+        assert len(sec.notch_depths_outer_mm) == sec.segments
+        assert len(sec.notch_depths_inner_mm) == sec.segments
+        # Per-notch optimization should produce non-uniform depths (not constant curvature).
+        assert np.std(sec.notch_depths_outer_mm) > 1e-4 or np.std(sec.notch_depths_inner_mm) > 1e-4
+
