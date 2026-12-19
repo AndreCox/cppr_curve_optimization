@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Sequence
+import warnings
 
 import numpy as np
 from scipy.optimize import least_squares
 
 import cppr_core
 from cppr_curve_optimization.curves import analyze_curve, resample_arclength
-from cppr_curve_optimization.design import BasePoseSpec, MaterialSpec, RobotSpec, SectionSpec
+from cppr_curve_optimization.design import (
+    BasePoseSpec,
+    MaterialSpec,
+    RobotSpec,
+    SectionSpec,
+    full_cut_depth_mm,
+)
 from cppr_curve_optimization.solver import (
     CurveFitMetrics,
     SolveResult,
@@ -74,14 +81,43 @@ def _depth_bounds(
     max_depth_frac: float = 0.88,
     min_backbone_mm: float = 0.35,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
-    """Safe manufacturing bounds for outer and inner notch depths (mm)."""
-    d_outer = 2.0 * sec.radius_outer_mm
-    d_inner = 2.0 * sec.radius_inner_mm
+    """Safe manufacturing bounds for outer and inner notch depths (mm).
+
+    Fractions are of a full cut-through depth for the section's cut type (the OD for chord cuts,
+    half the circumference for radial cuts), and ``min_backbone_mm`` is the uncut material left at
+    the deepest notch: across the tube for chord cuts, the outer-surface arc for radial cuts.
+    """
+    d_outer = full_cut_depth_mm(sec.radius_outer_mm, sec.cut_type)
+    d_inner = full_cut_depth_mm(sec.radius_inner_mm, sec.cut_type)
     lo_o = min_depth_frac * d_outer
     lo_i = min_depth_frac * d_inner
     hi_o = min(max_depth_frac * d_outer, max(lo_o + 0.1, d_outer - min_backbone_mm))
     hi_i = min(max_depth_frac * d_inner, max(lo_i + 0.1, d_inner - min_backbone_mm))
     return (lo_o, hi_o), (lo_i, hi_i)
+
+
+def strain_penalty(
+    solve: SolveResult,
+    weight: float,
+    safety_factor: float,
+    n_notches: int,
+) -> np.ndarray:
+    """``n_notches`` residual terms ``weight * max(0, safety_factor * utilization - 1)``.
+
+    Utilization is notch bending strain / material strain limit, computed by cppr-core with the
+    same edge-strain formulas as CPPR Studio, so the terms are zero for a design inside the limit.
+    The length is fixed (padded with the robot-wide peak if the solver reports fewer notches) so
+    the least-squares residual keeps a constant size.
+    """
+    if weight <= 0.0:
+        return np.zeros(0)
+    util = [u for sec in (solve.notch_utilizations or []) for u in sec]
+    if len(util) < n_notches:
+        util += [solve.max_strain_utilization] * (n_notches - len(util))
+    util_arr = np.asarray(util[:n_notches], dtype=float)
+    # Aim 3 % under the limit: a soft penalty settles slightly over its target, and the
+    # finer verification solve reads strain ~1-2 % higher than the optimizer's own solves.
+    return weight * np.maximum(0.0, safety_factor * util_arr - 0.97)
 
 
 def seed_depths_from_curve(
@@ -124,8 +160,8 @@ def seed_depths_from_curve(
             max_depth_frac=max_depth_frac,
             min_backbone_mm=min_backbone_mm,
         )
-        od_o = 2.0 * sec.radius_outer_mm
-        od_i = 2.0 * sec.radius_inner_mm
+        od_o = full_cut_depth_mm(sec.radius_outer_mm, sec.cut_type)
+        od_i = full_cut_depth_mm(sec.radius_inner_mm, sec.cut_type)
         frac = lo_frac + (hi_frac - lo_frac) * weights
         d_o = [float(np.clip(f * od_o, lo_o, hi_o)) for f in frac]
         d_i = [float(np.clip(f * od_i, lo_i, hi_i)) for f in frac]
@@ -167,13 +203,14 @@ def initialize_robot_for_curve(
 
     for i in range(num_sections):
         base_sec = templates[i]
+        pcc_dict = base_sec.to_core_dict(pcc=True)  # chord-equivalent depths for the chord-only PCC model
         y_outer, y_inner = cppr_core.pcc_neutral_axes(
             base_sec.radius_outer_mm,
             base_sec.radius_inner_mm,
             base_sec.wall_outer_mm,
             base_sec.wall_inner_mm,
-            base_sec.notch_depth_outer_mm,
-            base_sec.notch_depth_inner_mm,
+            pcc_dict["notch_depth_outer_mm"],
+            pcc_dict["notch_depth_inner_mm"],
         )
         sec_len = analysis.section_lengths_mm[i]
         pitch_target = base_sec.notch_length_mm + base_sec.uncut_length_mm
@@ -224,6 +261,11 @@ def _run_single_pcc(
     n_sample_points: int,
     tip_weight: float,
     max_nfev: int,
+    strain_weight: float = 200.0,
+    strain_safety_factor: float = 1.0,
+    min_depth_frac: float = 0.10,
+    max_depth_frac: float = 0.88,
+    min_backbone_mm: float = 0.35,
 ) -> OptimizationResult:
     """Runs one TRF pass of PCC multi-section optimization."""
     target_resampled, _, _ = resample_arclength(target_mm, n_samples=n_sample_points)
@@ -248,17 +290,24 @@ def _run_single_pcc(
             lb.append(-180.0)
             ub.append(180.0)
 
-    # 3. Section pitch scale (adjusts notch_length & uncut_length proportionally in PCC)
+    # 3. Independent notch & uncut length scales per section (longer notches lower the strain
+    #    needed for the same bend, so the ratio must be free once strain is constrained)
     if optimize_lengths:
         for _ in range(n_sec):
-            x0.append(1.0)
-            lb.append(0.5)
-            ub.append(1.8)
+            for _ in range(2):
+                x0.append(1.0)
+                lb.append(0.5)
+                ub.append(1.8)
 
     # 4. Uniform outer & inner notch depths
     if optimize_depths:
         for sec in work.sections:
-            (lo_o, hi_o), (lo_i, hi_i) = _depth_bounds(sec)
+            (lo_o, hi_o), (lo_i, hi_i) = _depth_bounds(
+                sec,
+                min_depth_frac=min_depth_frac,
+                max_depth_frac=max_depth_frac,
+                min_backbone_mm=min_backbone_mm,
+            )
             x0.append(float(np.clip(sec.notch_depth_outer_mm, lo_o, hi_o)))
             lb.append(lo_o)
             ub.append(hi_o)
@@ -283,6 +332,7 @@ def _run_single_pcc(
 
     orig_notch = [s.notch_length_mm for s in work.sections]
     orig_uncut = [s.uncut_length_mm for s in work.sections]
+    n_notches = sum(int(s.segments) for s in work.sections)
     history: list[float] = []
 
     def unpack(x: np.ndarray) -> RobotSpec:
@@ -297,10 +347,11 @@ def _run_single_pcc(
                 k += 1
         if optimize_lengths:
             for i in range(n_sec):
-                scale = float(x[k])
-                k += 1
-                cand.sections[i].notch_length_mm = float(np.clip(orig_notch[i] * scale, 0.5, 45.0))
-                cand.sections[i].uncut_length_mm = float(np.clip(orig_uncut[i] * scale, 0.5, 45.0))
+                scale_n = float(x[k])
+                scale_u = float(x[k + 1])
+                k += 2
+                cand.sections[i].notch_length_mm = float(np.clip(orig_notch[i] * scale_n, 0.5, 45.0))
+                cand.sections[i].uncut_length_mm = float(np.clip(orig_uncut[i] * scale_u, 0.5, 45.0))
         if optimize_depths:
             for i in range(n_sec):
                 cand.sections[i].notch_depth_outer_mm = float(x[k])
@@ -327,7 +378,9 @@ def _run_single_pcc(
         tip_diff = tip_weight * (res.tip - target_resampled[-1])
         rms = float(np.sqrt(np.mean(np.sum((pts - target_resampled) ** 2, axis=1))))
         history.append(rms)
-        return np.concatenate([diff, tip_diff])
+        return np.concatenate(
+            [diff, tip_diff, strain_penalty(res, strain_weight, strain_safety_factor, n_notches)]
+        )
 
     opt = least_squares(
         residual,
@@ -356,6 +409,24 @@ def _run_single_pcc(
     )
 
 
+def _better(
+    cand: OptimizationResult,
+    best: OptimizationResult,
+    strain_aware: bool,
+    safety_factor: float,
+    margin: float = 0.0,
+) -> bool:
+    """Prefers designs inside the strain limit, then lower RMS error."""
+    if strain_aware:
+        ok_c = cand.solve.max_strain_utilization * safety_factor <= 1.0 + 1e-6
+        ok_b = best.solve.max_strain_utilization * safety_factor <= 1.0 + 1e-6
+        if ok_c != ok_b:
+            return ok_c
+        if not ok_c:
+            return cand.solve.max_strain_utilization < best.solve.max_strain_utilization
+    return cand.metrics.rms_mm + margin < best.metrics.rms_mm
+
+
 def _resegment_section(sec: SectionSpec, new_segments: int) -> None:
     """Updates ``sec.segments`` while preserving total span and notch/uncut ratio."""
     span = sec.notched_span_mm
@@ -382,8 +453,17 @@ def optimize_pcc(
     n_sample_points: int = 60,
     tip_weight: float = 1.5,
     max_nfev: int = 250,
+    strain_weight: float = 200.0,
+    strain_safety_factor: float = 1.0,
+    min_depth_frac: float = 0.10,
+    max_depth_frac: float = 0.88,
+    min_backbone_mm: float = 0.35,
 ) -> OptimizationResult:
-    """Stage 1: Fast PCC multi-section optimization over actuations, rolls, lengths, depths, and optional segments."""
+    """Stage 1: Fast PCC multi-section optimization over actuations, rolls, lengths, depths, and optional segments.
+
+    Notch strain above ``material.strain_limit / strain_safety_factor`` is penalised with
+    ``strain_weight`` (set it to 0 to disable the constraint).
+    """
     kwargs = dict(
         optimize_rolls=optimize_rolls,
         optimize_lengths=optimize_lengths,
@@ -392,9 +472,47 @@ def optimize_pcc(
         n_sample_points=n_sample_points,
         tip_weight=tip_weight,
         max_nfev=max_nfev,
+        strain_weight=strain_weight,
+        strain_safety_factor=strain_safety_factor,
+        min_depth_frac=min_depth_frac,
+        max_depth_frac=max_depth_frac,
+        min_backbone_mm=min_backbone_mm,
     )
-    best = _run_single_pcc(robot, target_mm, **kwargs)
-    total_nfev = best.nfev
+    def run(seed: RobotSpec) -> OptimizationResult:
+        # Continuation: fit freely first, then enforce the strain limit from that fit. Starting
+        # with the penalty active tends to collapse toward a straight (zero-strain) robot.
+        if strain_weight <= 0.0:
+            return _run_single_pcc(seed, target_mm, **kwargs)
+        free = _run_single_pcc(seed, target_mm, **{**kwargs, "strain_weight": 0.0})
+        if free.solve.max_strain_utilization * strain_safety_factor <= 1.0:
+            return free
+        limited = _run_single_pcc(free.robot, target_mm, **kwargs)
+        limited.nfev += free.nfev
+        return limited
+
+    def low_strain_seed(seed: RobotSpec) -> RobotSpec:
+        # Long, deep notches bend the same amount with less strain (strain ~ y_max * theta / h).
+        # Without this seed the strain-limited search often settles on short-notch designs that
+        # can only meet the limit by barely bending.
+        out = seed.clone()
+        for sec in out.sections:
+            pitch = sec.pitch_mm
+            sec.notch_length_mm = float(np.clip(pitch * 2.0 / 3.0, 0.5, 45.0))
+            sec.uncut_length_mm = float(np.clip(pitch - sec.notch_length_mm, 0.5, 45.0))
+            if optimize_depths:
+                (_, hi_o), (_, hi_i) = _depth_bounds(
+                    sec,
+                    min_depth_frac=min_depth_frac,
+                    max_depth_frac=max_depth_frac,
+                    min_backbone_mm=min_backbone_mm,
+                )
+                sec.notch_depth_outer_mm = min(hi_o, 0.87 * full_cut_depth_mm(sec.radius_outer_mm, sec.cut_type))
+                sec.notch_depth_inner_mm = min(hi_i, 0.87 * full_cut_depth_mm(sec.radius_inner_mm, sec.cut_type))
+                sec.notch_depths_outer_mm = None
+                sec.notch_depths_inner_mm = None
+        return out
+
+    seeds = [robot]
     if multi_start and len(robot.sections) == 2 and optimize_lengths:
         _, _, total_length = resample_arclength(target_mm, n_samples=n_sample_points)
         for frac in (0.40, 0.55, 0.65):
@@ -405,10 +523,17 @@ def optimize_pcc(
                 ratio = sec.notch_length_mm / max(sec.pitch_mm, 1e-6)
                 sec.notch_length_mm = float(np.clip(pitch * ratio, 0.5, 45.0))
                 sec.uncut_length_mm = float(np.clip(pitch - sec.notch_length_mm, 0.5, 45.0))
-            cand = _run_single_pcc(seed, target_mm, **kwargs)
-            total_nfev += cand.nfev
-            if cand.metrics.rms_mm < best.metrics.rms_mm:
-                best = cand
+            seeds.append(seed)
+    if strain_weight > 0.0 and optimize_lengths:
+        seeds += [low_strain_seed(s) for s in seeds]
+
+    best = run(seeds[0])
+    total_nfev = best.nfev
+    for seed in seeds[1:]:
+        cand = run(seed)
+        total_nfev += cand.nfev
+        if _better(cand, best, strain_weight > 0.0, strain_safety_factor):
+            best = cand
 
     if optimize_segments:
         for sec_idx in range(len(best.robot.sections)):
@@ -422,9 +547,9 @@ def optimize_pcc(
                     continue
                 trial_robot = best.robot.clone()
                 _resegment_section(trial_robot.sections[sec_idx], seg_count)
-                cand = _run_single_pcc(trial_robot, target_mm, **kwargs)
+                cand = run(trial_robot)
                 total_nfev += cand.nfev
-                if cand.metrics.rms_mm + 1e-3 < best.metrics.rms_mm:
+                if _better(cand, best, strain_weight > 0.0, strain_safety_factor, margin=1e-3):
                     best = cand
                     cur_segs = seg_count
 
@@ -433,6 +558,58 @@ def optimize_pcc(
 
 
 def optimize_cosserat(
+    robot: RobotSpec,
+    target_mm: np.ndarray,
+    *,
+    strain_weight: float = 200.0,
+    strain_safety_factor: float = 1.0,
+    **kwargs,
+) -> OptimizationResult:
+    """Stage 2: 3D Cosserat rod refinement with per-notch or polynomial depth profiles.
+
+    Notch strain above ``material.strain_limit / strain_safety_factor`` (cppr-core's per-notch
+    strain, as in CPPR Studio) is penalised with ``strain_weight``; set it to 0 to disable.
+    With the limit on, three passes run: a tenth-weight pass, a full-weight pass continuing
+    from it, and a full-weight pass from the start (which pass works best varies by design,
+    because a stiff penalty can stall the trust-region search). The best design (inside the
+    limit first, then lowest RMS) wins, and is never worse than the starting design. Other keyword arguments: see
+    ``_optimize_cosserat_pass``.
+    """
+    if strain_weight <= 0.0:
+        return _optimize_cosserat_pass(robot, target_mm, strain_weight=0.0, **kwargs)
+    soft = _optimize_cosserat_pass(
+        robot, target_mm, strain_weight=0.1 * strain_weight, strain_safety_factor=strain_safety_factor, **kwargs
+    )
+    hard = _optimize_cosserat_pass(
+        soft.robot,
+        target_mm,
+        strain_weight=strain_weight,
+        strain_safety_factor=strain_safety_factor,
+        **{**kwargs, "seed_depths_from_curvature": False},
+    )
+    direct = _optimize_cosserat_pass(
+        robot, target_mm, strain_weight=strain_weight, strain_safety_factor=strain_safety_factor, **kwargs
+    )
+    runs = (soft, hard, direct)
+    best = soft
+    for cand in runs[1:]:
+        if cand.solve.converged and (
+            not best.solve.converged or _better(cand, best, True, strain_safety_factor)
+        ):
+            best = cand
+    best.nfev = sum(r.nfev for r in runs)
+    best.history_rms_mm = [v for r in runs for v in r.history_rms_mm]
+    if best.solve.max_strain_utilization * strain_safety_factor > 1.0:
+        warnings.warn(
+            f"No design inside the strain limit was found: peak notch strain {100 * best.solve.max_strain:.2f} % "
+            f"({best.solve.max_strain_utilization:.2f}x the material limit). Try more notches per section, a "
+            "higher max_depth_frac, or more sections.",
+            stacklevel=2,
+        )
+    return best
+
+
+def _optimize_cosserat_pass(
     robot: RobotSpec,
     target_mm: np.ndarray,
     *,
@@ -455,9 +632,16 @@ def optimize_cosserat(
     depth_reg: float = 0.05,
     max_nfev: int = 40,
     max_push_pull_fraction: float = 0.55,
+    strain_weight: float = 200.0,
+    strain_safety_factor: float = 1.0,
     verbose: bool = True,
 ) -> OptimizationResult:
-    """Stage 2: 3D Cosserat rod refinement with per-notch or polynomial depth profiles."""
+    """Stage 2: 3D Cosserat rod refinement with per-notch or polynomial depth profiles.
+
+    Notch strain above ``material.strain_limit / strain_safety_factor`` (cppr-core's per-notch
+    strain, as in CPPR Studio) is penalised with ``strain_weight``; set it to 0 to disable.
+    Depth fractions are of a full cut-through depth for each section's cut type.
+    """
     per_notch = profile_degree is None or profile_degree == "per_notch"
     if not per_notch and (not isinstance(profile_degree, int) or profile_degree < 0 or profile_degree > 2):
         raise ValueError(
@@ -477,6 +661,7 @@ def optimize_cosserat(
     n_sec = len(work.sections)
     orig_notch = [s.notch_length_mm for s in work.sections]
     orig_uncut = [s.uncut_length_mm for s in work.sections]
+    n_notches = sum(int(s.segments) for s in work.sections)
 
     session = cppr_core.CosseratSession(
         samples_per_notch=samples_per_notch,
@@ -657,9 +842,18 @@ def optimize_cosserat(
             print(
                 f"  [cosserat eval {eval_counter:2d}] rms={rms:.3f} mm "
                 f"tip={np.linalg.norm(res.tip - target_resampled[-1]):.3f} mm "
+                f"strain={100 * res.max_strain:.2f}% (util {res.max_strain_utilization:.2f}) "
                 f"conv={res.converged} ({res.solve_time_ms:.1f} ms)"
             )
-        return np.concatenate([diff, tip_diff, np.asarray(reg_terms, dtype=float), [conv_penalty]])
+        return np.concatenate(
+            [
+                diff,
+                tip_diff,
+                np.asarray(reg_terms, dtype=float),
+                [conv_penalty],
+                strain_penalty(res, strain_weight, strain_safety_factor, n_notches),
+            ]
+        )
 
     opt = least_squares(
         residual,
@@ -673,25 +867,34 @@ def optimize_cosserat(
         max_nfev=max_nfev,
     )
 
-    best = unpack(opt.x)
-    # High-fidelity cold verification solve (matches CPPR Studio tolerance & modes).
-    verify_solve = evaluate_cosserat(
-        best,
-        samples_per_notch=max(6, samples_per_notch),
-        curvature_modes=max(4, curvature_modes),
-        torsion_modes=torsion_modes,
-        planar=planar,
-        centroid_scale=centroid_scale,
-        max_iterations=100,
-        residual_tolerance=1e-6,
-        max_push_pull_fraction=max_push_pull_fraction,
-    )
-    metrics = compute_curve_metrics(verify_solve.centerline, target_mm)
-    return OptimizationResult(
-        stage="cosserat",
-        robot=best,
-        solve=verify_solve,
-        metrics=metrics,
-        nfev=int(opt.nfev),
-        history_rms_mm=history,
-    )
+    def verified(cand: RobotSpec) -> OptimizationResult:
+        # High-fidelity cold verification solve (matches CPPR Studio tolerance & modes).
+        solve = evaluate_cosserat(
+            cand,
+            samples_per_notch=max(6, samples_per_notch),
+            curvature_modes=max(4, curvature_modes),
+            torsion_modes=torsion_modes,
+            planar=planar,
+            centroid_scale=centroid_scale,
+            max_iterations=100,
+            residual_tolerance=1e-6,
+            max_push_pull_fraction=max_push_pull_fraction,
+        )
+        return OptimizationResult(
+            stage="cosserat",
+            robot=cand,
+            solve=solve,
+            metrics=compute_curve_metrics(solve.centerline, target_mm),
+            nfev=int(opt.nfev),
+            history_rms_mm=history,
+        )
+
+    result = verified(unpack(opt.x))
+    # The local search can end worse than it started (e.g. pushed off a good PCC seed by the
+    # strain penalty); never return a design that is worse than the starting one.
+    start = verified(unpack(np.asarray(x0, dtype=float)))
+    if start.solve.converged and (
+        not result.solve.converged or _better(start, result, strain_weight > 0.0, strain_safety_factor)
+    ):
+        result = start
+    return result

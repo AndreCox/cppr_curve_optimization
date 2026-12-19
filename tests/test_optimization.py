@@ -251,10 +251,12 @@ def test_load_4col_csv_and_fit_curve_3d(tmp_path):
         ],
         material=MaterialSpec.pla(),
     )
+    # 12 notches per section and 90 % depth: with only 8 notches (or an 82 % cap) the 2 % strain
+    # limit leaves too little bend per notch for this curve and results vary from run to run.
     init = initialize_robot_for_curve(
         local_pts,
         template_sections=sections,
-        segments_per_section=8,
+        segments_per_section=12,
     )
     pcc_res = optimize_pcc(
         init,
@@ -262,8 +264,12 @@ def test_load_4col_csv_and_fit_curve_3d(tmp_path):
         optimize_lengths=True,
         optimize_depths=True,
         multi_start=True,
+        max_depth_frac=0.9,
     )
-    assert pcc_res.metrics.rms_mm < 2.5
+    # The PCC stage is only a seed. curve_3d has ~6 mm-radius bends, and inside the 2 % strain
+    # limit two 8-notch sections cannot follow them as closely as an over-strained design could.
+    assert pcc_res.metrics.rms_mm < 5.0
+    assert pcc_res.solve.max_strain_utilization <= 1.0
 
     cos_res = optimize_cosserat(
         pcc_res.robot,
@@ -272,7 +278,7 @@ def test_load_4col_csv_and_fit_curve_3d(tmp_path):
         optimize_lengths=True,
         seed_depths_from_curvature=False,
         min_depth_frac=0.25,
-        max_depth_frac=0.82,
+        max_depth_frac=0.9,
         depth_reg=0.15,
         samples_per_notch=4,
         curvature_modes=4,
@@ -282,7 +288,8 @@ def test_load_4col_csv_and_fit_curve_3d(tmp_path):
         verbose=False,
     )
     assert cos_res.solve.converged
-    assert cos_res.metrics.rms_mm < 2.0
+    assert cos_res.solve.max_strain_utilization <= 1.0
+    assert cos_res.metrics.rms_mm < 3.0
     assert cos_res.metrics.tip_error_mm < 2.5
 
     out_path = tmp_path / "curve_3d_fit.cppr.json"

@@ -24,6 +24,18 @@ class SolveResult:
     solve_time_ms: float
     message: str | None = None
     section_centerlines: list[np.ndarray] | None = None
+    #: Largest notch bending strain (fraction) anywhere in the robot.
+    max_strain: float = 0.0
+    #: Largest strain / material strain limit anywhere in the robot (> 1 means over the limit).
+    max_strain_utilization: float = 0.0
+    #: Per-section lists of per-notch utilizations (strain / strain limit), base to tip.
+    notch_utilizations: list[list[float]] | None = None
+    #: Per-section lists of per-notch peak strains (fraction), base to tip.
+    notch_strains: list[list[float]] | None = None
+
+    @property
+    def within_strain_limit(self) -> bool:
+        return self.max_strain_utilization <= 1.0 + 1e-9
 
 
 @dataclass
@@ -39,14 +51,8 @@ class CurveFitMetrics:
     s_norm: np.ndarray
 
 
-def evaluate_pcc(robot: RobotSpec) -> SolveResult:
-    """Evaluates the Piecewise-Constant Curvature (PCC) model from ``cppr-core``."""
-    raw = cppr_core.solve_pcc(
-        [s.to_core_dict() for s in robot.sections],
-        list(robot.rolls_deg),
-        list(robot.q_mm),
-        robot.base_pose.to_core_dict(),
-    )
+def _solve_result(raw: dict) -> SolveResult:
+    sections = raw.get("sections", [])
     return SolveResult(
         model=str(raw["model"]),
         centerline=np.asarray(raw["centerline"], dtype=float),
@@ -56,10 +62,25 @@ def evaluate_pcc(robot: RobotSpec) -> SolveResult:
         residual=float(raw["residual"]),
         solve_time_ms=float(raw["solve_time_ms"]),
         message=raw["message"],
-        section_centerlines=[
-            np.asarray(sec["centerline"], dtype=float) for sec in raw["sections"]
+        section_centerlines=[np.asarray(sec["centerline"], dtype=float) for sec in sections],
+        max_strain=float(raw.get("max_strain", 0.0)),
+        max_strain_utilization=float(raw.get("max_strain_utilization", 0.0)),
+        notch_utilizations=[
+            [float(n["utilization"]) for n in sec.get("notch_strains", [])] for sec in sections
         ],
+        notch_strains=[[float(n["max_strain"]) for n in sec.get("notch_strains", [])] for sec in sections],
     )
+
+
+def evaluate_pcc(robot: RobotSpec) -> SolveResult:
+    """Evaluates the Piecewise-Constant Curvature (PCC) model from ``cppr-core``."""
+    raw = cppr_core.solve_pcc(
+        [s.to_core_dict(pcc=True) for s in robot.sections],
+        list(robot.rolls_deg),
+        list(robot.q_mm),
+        robot.base_pose.to_core_dict(),
+    )
+    return _solve_result(raw)
 
 
 def evaluate_cosserat(
@@ -112,19 +133,7 @@ def evaluate_cosserat(
             max_push_pull_fraction=max_push_pull_fraction,
         )
 
-    return SolveResult(
-        model=str(raw["model"]),
-        centerline=np.asarray(raw["centerline"], dtype=float),
-        tip=np.asarray(raw["tip"], dtype=float),
-        converged=bool(raw["converged"]),
-        iterations=int(raw["iterations"]),
-        residual=float(raw["residual"]),
-        solve_time_ms=float(raw["solve_time_ms"]),
-        message=raw["message"],
-        section_centerlines=[
-            np.asarray(sec["centerline"], dtype=float) for sec in raw["sections"]
-        ],
-    )
+    return _solve_result(raw)
 
 
 def compute_curve_metrics(

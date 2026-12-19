@@ -1,0 +1,158 @@
+"""Regression tests: strain constraint, radial depth bounds, Studio round-trip, material strain limits."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+
+import numpy as np
+
+from cppr_curve_optimization import (
+    MaterialSpec,
+    RobotSpec,
+    SectionSpec,
+    TubeSpec,
+    evaluate_cosserat,
+    full_cut_depth_mm,
+    initialize_robot_for_curve,
+    make_spatial_3d_curve,
+    optimize_cosserat,
+    optimize_pcc,
+)
+from cppr_curve_optimization.optimizer import _depth_bounds
+
+
+def _two_section_robot(cut_type: str = "chord", material: MaterialSpec | None = None) -> RobotSpec:
+    mat = material or MaterialSpec.nitinol()
+    outer = TubeSpec.parse("8.000x0.328")
+    inner = TubeSpec.parse("6.900x0.230")
+    outer2 = TubeSpec.parse("5.994x0.254")
+    inner2 = TubeSpec.parse("5.001x0.239")
+    secs = [
+        SectionSpec.from_tubes(outer, inner, segments=6, material=mat, cut_type=cut_type),
+        SectionSpec.from_tubes(outer2, inner2, segments=6, material=mat, cut_type=cut_type),
+    ]
+    return RobotSpec(sections=secs, rolls_deg=[0.0, 40.0], q_mm=[2.0, 2.0], push_pull_mm=[-2.0, -2.0])
+
+
+def _studio_project(robot: RobotSpec) -> dict:
+    """A project as CPPR Studio would save it after the user edited it."""
+    data = robot.to_cppr_studio_dict(name="Edited in Studio")
+    data["settings"]["bedWidth"] = 321
+    disabled = copy.deepcopy(data["segments"][0])
+    disabled.update(id="seg-off", name="Spare", enabled=False)
+    data["segments"].insert(1, disabled)
+    for seg in (data["segments"][0], data["segments"][2]):
+        seg["tipFeature"] = {"enabled": True, "extension": 6, "holeDiameter": 2, "holeDistance": 2, "angleDeg": 90}
+        seg["innerExtension"], seg["outerExtension"] = 180.0, 162.0
+        seg["notes"] = "user notes"
+    data["segments"][2]["transmission"].update(
+        pattern="brickwork", length=data["segments"][0]["activeLength"] + 5.0, cutsPerRev=4
+    )
+    data["materials"].append({"id": "mine", "name": "Mine", "E": 1, "nu": 0.3, "strainLimit": 0.1, "density": 1})
+    return data
+
+
+def test_material_strain_limits_are_exported_not_invented():
+    robot = _two_section_robot(material=MaterialSpec.pla())  # E = 5.39 GPa, not Studio's 3.5 GPa PLA
+    data = robot.to_cppr_studio_dict()
+    mat_id = data["segments"][0]["outerTube"]["materialId"]
+    entry = next(m for m in data["materials"] if m["id"] == mat_id)
+    assert mat_id.startswith("opt_")
+    assert entry["strainLimit"] == 0.02
+
+    data = _two_section_robot(material=MaterialSpec.nitinol()).to_cppr_studio_dict()
+    assert data["segments"][0]["outerTube"]["materialId"] == "nitinol"
+
+    custom = MaterialSpec("Superflex", 3e9, 0.3, 1000.0, strain_limit=0.07)
+    data = _two_section_robot(material=custom).to_cppr_studio_dict()
+    entry = next(m for m in data["materials"] if m["id"] == data["segments"][0]["outerTube"]["materialId"])
+    assert entry["strainLimit"] == 0.07
+    reloaded = RobotSpec.from_dict(data)
+    assert reloaded.sections[0].material.strain_limit == 0.07
+    assert MaterialSpec.from_preset("nitinol").strain_limit == 0.02
+
+
+def test_radial_depths_use_radial_convention():
+    r = 3.0
+    assert math.isclose(full_cut_depth_mm(r, "chord"), 6.0)
+    assert math.isclose(full_cut_depth_mm(r, "radial"), math.pi * r)
+
+    chord = _two_section_robot("chord").sections[1]
+    radial = _two_section_robot("radial").sections[1]
+    (_, hi_c), _ = _depth_bounds(chord, max_depth_frac=0.88)
+    (_, hi_r), _ = _depth_bounds(radial, max_depth_frac=0.88)
+    R = radial.radius_outer_mm
+    # chord cap: window half-angle acos(1 - 0.88*2R/R) ~ 139 deg; radial cap: 0.88 * 180 = 158 deg
+    assert math.degrees(math.acos((R - hi_c) / R)) < 140.0
+    assert math.isclose(math.degrees(hi_r / R), 0.88 * 180.0, rel_tol=1e-6)
+    # min backbone: outer-surface arc left for radial cuts
+    (_, hi_bb), _ = _depth_bounds(radial, max_depth_frac=1.0, min_backbone_mm=1.0)
+    assert math.isclose(math.pi * R - hi_bb, 1.0, rel_tol=1e-9)
+    # from_tubes depth fractions follow the cut type too
+    assert math.isclose(radial.notch_depth_outer_mm, 0.75 * math.pi * R)
+
+
+def test_studio_roundtrip_keeps_user_edits(tmp_path):
+    robot = _two_section_robot()
+    path = tmp_path / "edited.cppr.json"
+    path.write_text(json.dumps(_studio_project(robot)), encoding="utf-8")
+
+    loaded = RobotSpec.load_json(path)
+    assert len(loaded.sections) == 2  # disabled segment ignored for optimization
+    loaded.push_pull_mm = [-3.0, -4.0]
+    loaded.rolls_deg = [10.0, 70.0]
+    loaded.sections[0].notch_length_mm *= 1.1  # section 1 grows -> transmission must follow
+    loaded.sections[1].notch_depths_outer_mm = [4.0] * 6
+    out = loaded.to_cppr_studio_dict()
+    src = json.loads(path.read_text(encoding="utf-8"))
+
+    assert out["name"] == "Edited in Studio"
+    assert out["settings"]["bedWidth"] == 321
+    assert any(m["id"] == "mine" for m in out["materials"])
+    assert [s["id"] for s in out["segments"]] == [s["id"] for s in src["segments"]]
+    assert out["segments"][1] == src["segments"][1]  # disabled segment untouched
+    for i in (0, 2):
+        seg = out["segments"][i]
+        assert seg["tipFeature"]["enabled"] is True
+        assert seg["innerExtension"] == 180.0 and seg["outerExtension"] == 162.0
+        assert seg["notes"] == "user notes"
+    s2 = out["segments"][2]
+    assert s2["transmission"]["pattern"] == "brickwork"
+    assert s2["transmission"]["cutsPerRev"] == 4
+    assert math.isclose(s2["transmission"]["length"], out["segments"][0]["activeLength"] + 5.0, abs_tol=1e-3)
+    # optimizer-owned fields are updated
+    assert s2["rollDeg"] == 70.0
+    assert s2["customNotches"]["qDesign"] == -4.0
+    assert s2["customNotches"]["gOuter"] == [4.0] * 6
+
+
+def test_cosserat_optimization_respects_strain_limit():
+    target = make_spatial_3d_curve(length_mm=150.0)
+    tubes = dict(material=MaterialSpec.nitinol(), notch_length_mm=5.0, uncut_length_mm=5.0)
+    from cppr_curve_optimization import sections_from_stacked_tubes
+
+    secs = sections_from_stacked_tubes(
+        ["5.994x0.254", "5.001x0.239", "6.900x0.230", "8.000x0.328"], cut_type="radial", **tubes
+    )
+    init = initialize_robot_for_curve(target.points_mm, template_sections=secs, segments_per_section=8)
+    pcc = optimize_pcc(init, target.points_mm, max_depth_frac=0.9)
+    cos = optimize_cosserat(
+        pcc.robot,
+        target.points_mm,
+        profile_degree=2,
+        max_depth_frac=0.9,
+        max_nfev=30,
+        verbose=False,
+    )
+    assert cos.solve.converged
+    assert cos.solve.max_strain_utilization <= 1.0 + 1e-3, cos.solve.max_strain
+    assert cos.metrics.tip_error_mm < 3.0
+
+    # the same run without the constraint goes over the limit, so the constraint is doing work
+    free = optimize_cosserat(
+        pcc.robot, target.points_mm, profile_degree=2, max_depth_frac=0.9, max_nfev=30, strain_weight=0.0, verbose=False
+    )
+    re = evaluate_cosserat(free.robot)
+    assert re.notch_utilizations and len(re.notch_utilizations) == 2

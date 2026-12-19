@@ -18,6 +18,7 @@ from cppr_curve_optimization.design import (
     RobotSpec,
     SectionSpec,
     TubeSpec,
+    full_cut_depth_mm,
     sections_from_stacked_tubes,
 )
 from cppr_curve_optimization.optimizer import (
@@ -55,6 +56,7 @@ __all__ = [
     "SolveResult",
     "TubeSpec",
     "align_curve_to_robot_frame",
+    "full_cut_depth_mm",
     "analyze_curve",
     "coeffs_from_depths",
     "compute_curve_metrics",

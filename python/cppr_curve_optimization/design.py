@@ -137,6 +137,25 @@ _CPPR_STUDIO_DEFAULT_MATERIALS: list[dict[str, Any]] = [
 ]
 
 
+def full_cut_depth_mm(radius_mm: float, cut_type: str) -> float:
+    """Notch depth that would cut the tube all the way through, in the convention of ``cut_type``.
+
+    Chord (flat-floor) depth ``g`` is measured across the tube, so a full cut is the OD (``2R``).
+    Radial depth ``g`` is the half-window arc length on the outer surface (``g = R * theta``,
+    as in cppr-core and CPPR Studio), so a full cut is half the circumference (``pi R``).
+    Depth fractions such as ``max_depth_frac`` are fractions of this value.
+    """
+    r = float(radius_mm)
+    return float(np.pi * r) if str(cut_type) == "radial" else 2.0 * r
+
+
+def _chord_equivalent_depth(radius_mm: float, radial_depth_mm: float) -> float:
+    """Chord depth whose flat cut opens the same window as a radial cut of arc depth ``g``."""
+    r = float(radius_mm)
+    theta = min(np.pi, max(0.0, float(radial_depth_mm) / max(r, 1e-9)))
+    return float(r * (1.0 - np.cos(theta)))
+
+
 def _rel_close(a: float, b: float, rtol: float = 0.005) -> bool:
     return abs(a - b) <= rtol * max(abs(a), abs(b), 1e-9)
 
@@ -146,6 +165,7 @@ def _resolve_studio_material(mat: "MaterialSpec", materials: list[dict[str, Any]
     e_mpa = float(mat.youngs_modulus_pa) / 1e6
     nu = float(mat.poisson_ratio)
     density = float(mat.density_kg_m3) / 1000.0
+    strain_limit = float(mat.strain_limit)
     mat_base = mat.name.strip().lower()
 
     for entry in materials:
@@ -153,6 +173,7 @@ def _resolve_studio_material(mat: "MaterialSpec", materials: list[dict[str, Any]
             _rel_close(float(entry["E"]), e_mpa)
             and _rel_close(float(entry["nu"]), nu)
             and _rel_close(float(entry["density"]), density)
+            and _rel_close(float(entry.get("strainLimit", strain_limit)), strain_limit)
         ):
             continue
         entry_id = str(entry["id"]).lower()
@@ -175,7 +196,7 @@ def _resolve_studio_material(mat: "MaterialSpec", materials: list[dict[str, Any]
             "name": str(mat.name),
             "E": e_mpa,
             "nu": nu,
-            "strainLimit": 0.05,
+            "strainLimit": strain_limit,
             "density": density,
             "color": "#7f8fa6",
             "note": "Imported from cppr_curve_optimization",
@@ -212,7 +233,7 @@ def _section_local_waypoints(
         pts_3d = None
 
     if pts_3d is None or len(pts_3d) < 2:
-        raw_pcc = cppr_core.solve_pcc([sec_dict], [0.0], [-float(push_pull_mm)])
+        raw_pcc = cppr_core.solve_pcc([sec.to_core_dict(pcc=True)], [0.0], [-float(push_pull_mm)])
         pts_3d = np.asarray(raw_pcc["centerline"], dtype=float)
 
     xz = pts_3d[:, [0, 2]]
@@ -252,6 +273,8 @@ class MaterialSpec:
     youngs_modulus_pa: float
     poisson_ratio: float
     density_kg_m3: float
+    #: Maximum usable bending strain (fraction, 0.02 = 2 %), as in CPPR Studio's material library.
+    strain_limit: float = 0.02
 
     @classmethod
     def pla(cls) -> "MaterialSpec":
@@ -261,16 +284,18 @@ class MaterialSpec:
             youngs_modulus_pa=5.39e9,
             poisson_ratio=0.35,
             density_kg_m3=1240.0,
+            strain_limit=0.02,
         )
 
     @classmethod
     def nitinol(cls) -> "MaterialSpec":
-        """Superelastic nitinol defaults from Oliver-Butler et al. (2022)."""
+        """Superelastic nitinol defaults from Oliver-Butler et al. (2022) (2 % linear-elastic limit)."""
         return cls(
             name="Nitinol",
             youngs_modulus_pa=60.0e9,
             poisson_ratio=0.33,
             density_kg_m3=6450.0,
+            strain_limit=0.02,
         )
 
     @classmethod
@@ -280,6 +305,24 @@ class MaterialSpec:
             youngs_modulus_pa=2.0e9,
             poisson_ratio=0.40,
             density_kg_m3=1150.0,
+            strain_limit=0.05,
+        )
+
+    @classmethod
+    def from_preset(cls, preset_id: str, name: str | None = None) -> "MaterialSpec":
+        """Material from ``cppr_core.material_presets()`` (CPPR Studio's library ids, e.g. ``'nitinol'``)."""
+        import cppr_core
+
+        presets = cppr_core.material_presets()
+        if preset_id not in presets:
+            raise ValueError(f"Unknown material preset {preset_id!r}; choose from {sorted(presets)}")
+        p = presets[preset_id]
+        return cls(
+            name=name or preset_id,
+            youngs_modulus_pa=float(p["youngs_modulus_pa"]),
+            poisson_ratio=float(p["poisson_ratio"]),
+            density_kg_m3=float(p["density_kg_m3"]),
+            strain_limit=float(p["strain_limit"]),
         )
 
     def to_core_dict(self) -> dict[str, float]:
@@ -287,6 +330,7 @@ class MaterialSpec:
             "youngs_modulus_pa": float(self.youngs_modulus_pa),
             "poisson_ratio": float(self.poisson_ratio),
             "density_kg_m3": float(self.density_kg_m3),
+            "strain_limit": float(self.strain_limit),
         }
 
 
@@ -399,7 +443,11 @@ class SectionSpec:
         inner_material: MaterialSpec | None = None,
         cut_type: str = "chord",
     ) -> "SectionSpec":
-        """Creates a two-tube CPPR section from outer and inner ``TubeSpec`` dimensions."""
+        """Creates a two-tube CPPR section from outer and inner ``TubeSpec`` dimensions.
+
+        ``notch_depth_frac_*`` are fractions of a full cut-through depth for ``cut_type``
+        (the OD for chord cuts, half the circumference for radial cuts; see ``full_cut_depth_mm``).
+        """
         assert outer.id_mm is not None
         radial_clearance = 0.5 * (outer.id_mm - inner.od_mm)
         if radial_clearance <= 0.0:
@@ -412,8 +460,8 @@ class SectionSpec:
             radius_inner_mm=inner.radius_mm,
             wall_outer_mm=outer.wall_mm,
             wall_inner_mm=inner.wall_mm,
-            notch_depth_outer_mm=float(notch_depth_frac_outer * outer.od_mm),
-            notch_depth_inner_mm=float(notch_depth_frac_inner * inner.od_mm),
+            notch_depth_outer_mm=float(notch_depth_frac_outer * full_cut_depth_mm(outer.radius_mm, cut_type)),
+            notch_depth_inner_mm=float(notch_depth_frac_inner * full_cut_depth_mm(inner.radius_mm, cut_type)),
             notch_length_mm=float(notch_length_mm),
             uncut_length_mm=float(uncut_length_mm),
             segments=int(segments),
@@ -445,35 +493,47 @@ class SectionSpec:
             return [float(v) for v in self.notch_depths_inner_mm]
         return [float(self.notch_depth_inner_mm)] * self.segments
 
-    def to_core_dict(self) -> dict:
+    def to_core_dict(self, *, pcc: bool = False) -> dict:
+        """Section dict for cppr-core.
+
+        Per-notch depth arrays are always sent: cppr-core clamps the section-wide fallback depth
+        to the OD (a chord-cut limit), which would cap radial depths at a ~115 deg window.
+
+        ``pcc=True`` prepares the section for cppr-core's PCC model, which only knows chord cuts
+        and one uniform depth: radial depths are replaced by the chord depth that opens the same
+        window on the outer surface, ``R (1 - cos(g / R))``. That is an approximation; the
+        Cosserat model handles radial sections exactly.
+        """
+        g_out = self.effective_outer_depths()
+        g_in = self.effective_inner_depths()
+        cut_type = str(self.cut_type)
+        if pcc and cut_type == "radial":
+            g_out = [_chord_equivalent_depth(self.radius_outer_mm, g) for g in g_out]
+            g_in = [_chord_equivalent_depth(self.radius_inner_mm, g) for g in g_in]
+            cut_type = "chord"
+        if pcc:
+            g_out = [min(g, 2.0 * self.radius_outer_mm * 0.999) for g in g_out]
+            g_in = [min(g, 2.0 * self.radius_inner_mm * 0.999) for g in g_in]
         return {
             "radius_outer_mm": float(self.radius_outer_mm),
             "radius_inner_mm": float(self.radius_inner_mm),
             "wall_outer_mm": float(self.wall_outer_mm),
             "wall_inner_mm": float(self.wall_inner_mm),
-            "notch_depth_outer_mm": float(self.notch_depth_outer_mm),
-            "notch_depth_inner_mm": float(self.notch_depth_inner_mm),
+            "notch_depth_outer_mm": float(np.mean(g_out)),
+            "notch_depth_inner_mm": float(np.mean(g_in)),
             "notch_length_mm": float(self.notch_length_mm),
             "uncut_length_mm": float(self.uncut_length_mm),
             "segments": int(self.segments),
             "end_effector_mm": float(self.end_effector_mm),
-            "notch_depths_outer_mm": (
-                [float(v) for v in self.notch_depths_outer_mm]
-                if self.notch_depths_outer_mm is not None
-                else None
-            ),
-            "notch_depths_inner_mm": (
-                [float(v) for v in self.notch_depths_inner_mm]
-                if self.notch_depths_inner_mm is not None
-                else None
-            ),
+            "notch_depths_outer_mm": [float(v) for v in g_out],
+            "notch_depths_inner_mm": [float(v) for v in g_in],
             "material": self.material.to_core_dict(),
             "inner_material": (
                 self.inner_material.to_core_dict()
                 if self.inner_material is not None
                 else None
             ),
-            "cut_type": str(self.cut_type),
+            "cut_type": cut_type,
         }
 
 
@@ -529,6 +589,10 @@ class RobotSpec:
         0.0,
         0.0,
     )
+    #: The CPPR Studio project this robot was loaded from (``load_json``). On export, fields the
+    #: optimizer does not own (tip features, extensions, transmissions, names, settings, extra
+    #: materials, disabled segments) are carried over from it instead of being reset to defaults.
+    studio_source: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     def clone(self) -> "RobotSpec":
         return copy.deepcopy(self)
@@ -538,19 +602,43 @@ class RobotSpec:
         return sum(sec.total_length_mm for sec in self.sections)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        out = asdict(self)
+        out.pop("studio_source", None)
+        return out
+
+    def _studio_source_segments(self) -> tuple[dict[str, Any], list[int]] | None:
+        """The loaded Studio project and the indices of its segments that map onto ``sections``."""
+        src = self.studio_source
+        if not src or not isinstance(src.get("segments"), list):
+            return None
+        raw_segs = src["segments"]
+        idx = [i for i, s in enumerate(raw_segs) if s.get("enabled", True)] or list(range(len(raw_segs)))
+        if len(idx) != len(self.sections):
+            return None
+        return src, idx
 
     def to_cppr_studio_dict(
         self,
         *,
-        name: str = "Optimized CPPR Robot",
-        author: str = "cppr_curve_optimization",
+        name: str | None = None,
+        author: str | None = None,
     ) -> dict[str, Any]:
-        """Serializes the robot as a CPPR Studio ``Project`` (version 1) JSON dict."""
+        """Serializes the robot as a CPPR Studio ``Project`` (version 1) JSON dict.
+
+        If the robot was loaded from a Studio project (``studio_source``), that project is the
+        starting point: only the optimizer-owned fields (tubes, cut type, roll, lengths, notch
+        schedule, actuation, preview shape) are replaced, and each downstream transmission keeps
+        its length beyond the upstream notched span.
+        """
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        materials = copy.deepcopy(_CPPR_STUDIO_DEFAULT_MATERIALS)
+        source = self._studio_source_segments()
+        src_project: dict[str, Any] = copy.deepcopy(source[0]) if source else {}
+        src_idx = source[1] if source else []
+        src_segs: list[dict[str, Any]] = src_project.get("segments", [])
+        materials = copy.deepcopy(src_project.get("materials") or _CPPR_STUDIO_DEFAULT_MATERIALS)
         segments: list[dict[str, Any]] = []
         upstream_active_length = 0.0
+        src_upstream_active_length = 0.0
 
         for idx, sec in enumerate(self.sections):
             outer_mat_id = _resolve_studio_material(sec.material, materials)
@@ -641,23 +729,49 @@ class RobotSpec:
                     ),
                 }
             )
+            if source:
+                generated = segments[-1]
+                merged = copy.deepcopy(src_segs[src_idx[idx]])
+                for key in ("rollDeg", "activeLength", "notches", "beta", "cutType", "shape", "customNotches"):
+                    merged[key] = generated[key]
+                for tube in ("outerTube", "innerTube"):
+                    merged[tube] = {**merged.get(tube, {}), **generated[tube]}
+                tx = merged.get("transmission")
+                if isinstance(tx, dict) and idx > 0 and float(tx.get("length", 0.0)) > 0.0:
+                    beyond = float(tx["length"]) - src_upstream_active_length
+                    tx["length"] = round(upstream_active_length + max(0.0, beyond), 3)
+                if not str(merged.get("notes", "")).strip() or str(merged.get("notes", "")).startswith(
+                    "Cosserat-optimized section"
+                ):
+                    merged["notes"] = generated["notes"]
+                segments[-1] = merged
+                src_upstream_active_length += float(src_segs[src_idx[idx]].get("activeLength", active_len))
             upstream_active_length += active_len
 
+        if source:
+            all_segments = copy.deepcopy(src_segs)
+            for idx, seg in zip(src_idx, segments):
+                all_segments[idx] = seg
+        else:
+            all_segments = segments
+
         return {
+            **{k: v for k, v in src_project.items() if k not in ("segments", "materials", "cpprOptimization")},
             "version": 1,
-            "name": name,
-            "author": author,
-            "createdAt": now,
+            "name": name or src_project.get("name") or "Optimized CPPR Robot",
+            "author": author or src_project.get("author") or "cppr_curve_optimization",
+            "createdAt": src_project.get("createdAt") or now,
             "updatedAt": now,
             "materials": materials,
-            "settings": {
+            "settings": src_project.get("settings")
+            or {
                 "showActuationFan": True,
                 "colourByStrain": True,
                 "strictFabrication": True,
                 "bedWidth": 200,
                 "bedHeight": 200,
             },
-            "segments": segments,
+            "segments": all_segments,
             "cpprOptimization": {
                 "basePose": self.base_pose.to_core_dict(),
                 "qMm": [float(v) for v in self.q_mm],
@@ -672,8 +786,8 @@ class RobotSpec:
         self,
         path: str | Path,
         *,
-        name: str = "Optimized CPPR Robot",
-        author: str = "cppr_curve_optimization",
+        name: str | None = None,
+        author: str | None = None,
     ) -> Path:
         """Saves the design as a CPPR Studio compatible ``Project`` JSON file."""
         path = Path(path)
@@ -694,6 +808,7 @@ class RobotSpec:
                 youngs_modulus_pa=float(entry["E"]) * 1e6,
                 poisson_ratio=float(entry["nu"]),
                 density_kg_m3=float(entry["density"]) * 1000.0,
+                strain_limit=float(entry.get("strainLimit", 0.02)),
             )
 
         raw_segs = data.get("segments", [])
@@ -787,6 +902,7 @@ class RobotSpec:
             tip_load_world=tuple(
                 float(v) for v in opt_meta.get("tipLoadWorld", (0.0,) * 6)
             ),
+            studio_source=copy.deepcopy(data),
         )
 
     @classmethod
