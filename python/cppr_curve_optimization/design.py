@@ -105,6 +105,26 @@ _CPPR_STUDIO_DEFAULT_MATERIALS: list[dict[str, Any]] = [
         "note": "Brittle; only for desk-top demonstrations.",
     },
     {
+        "id": "resin_standard",
+        "name": "Standard resin (MSLA print)",
+        "E": 1500.0,
+        "nu": 0.38,
+        "strainLimit": 0.015,
+        "density": 1.15,
+        "color": "#e8e4da",
+        "note": "Anycubic-type standard photopolymer. Brittle; shape and fit prototypes only.",
+    },
+    {
+        "id": "resin_anycubic_white",
+        "name": "Anycubic Standard Resin V2 (white)",
+        "E": 1300.0,
+        "nu": 0.38,
+        "strainLimit": 0.015,
+        "density": 1.15,
+        "color": "#f2f0ea",
+        "note": "Datasheet: E 1.2-1.4 GPa, tensile 35-45 MPa. Brittle; shape and fit prototypes only.",
+    },
+    {
         "id": "tpu95",
         "name": "TPU 95A (3D print)",
         "E": 50.0,
@@ -285,6 +305,36 @@ class MaterialSpec:
             poisson_ratio=0.35,
             density_kg_m3=1240.0,
             strain_limit=0.02,
+        )
+
+    @classmethod
+    def standard_resin(cls) -> "MaterialSpec":
+        """Standard MSLA photopolymer (Anycubic-type): E 1.2-1.8 GPa, tensile strength 36-52 MPa.
+
+        The 1.5 % limit is about half the breaking strain: standard resin is brittle and
+        notch-sensitive, so it suits shape and fit prototypes rather than repeated flexing.
+        """
+        return cls(
+            name="Standard resin (MSLA print)",
+            youngs_modulus_pa=1.5e9,
+            poisson_ratio=0.38,
+            density_kg_m3=1150.0,
+            strain_limit=0.015,
+        )
+
+    @classmethod
+    def anycubic_standard_white(cls) -> "MaterialSpec":
+        """Anycubic Standard Resin V2, white, from its datasheet: E 1.2-1.4 GPa (1.3 used), tensile
+        strength 35-45 MPa. Same 1.5 % limit as :meth:`standard_resin` (about half the elastic limit;
+        the 25-30 % elongation at break is a single smooth-bar pull, not repeated notched bending).
+        Poisson ratio and density are typical photopolymer values (not on the datasheet).
+        """
+        return cls(
+            name="Anycubic Standard Resin V2 (white)",
+            youngs_modulus_pa=1.3e9,
+            poisson_ratio=0.38,
+            density_kg_m3=1150.0,
+            strain_limit=0.015,
         )
 
     @classmethod
