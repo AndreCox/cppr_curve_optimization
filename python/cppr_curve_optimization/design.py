@@ -426,6 +426,12 @@ class SectionSpec:
     material: MaterialSpec = field(default_factory=MaterialSpec.pla)
     inner_material: MaterialSpec | None = None
     cut_type: str = "chord"
+    #: Optional per-notch heights h_j (mm), base to tip; ``notch_length_mm`` is then their mean.
+    notch_lengths_mm: list[float] | None = None
+    #: Model each notch + ring cell as springs in series (the ring as full tube) in the
+    #: Cosserat model, instead of smearing the notched section over the whole cell.
+    #: Needed for per-notch heights to mean anything; always on when they are set.
+    rigid_rings: bool = False
 
     @classmethod
     def from_tubes(
@@ -473,11 +479,18 @@ class SectionSpec:
 
     @property
     def pitch_mm(self) -> float:
-        return float(self.notch_length_mm + self.uncut_length_mm)
+        """Mean notch + ring pitch (exact when all notches share one height)."""
+        return float(self.notched_span_mm / max(int(self.segments), 1))
 
     @property
     def notched_span_mm(self) -> float:
-        return float(self.segments * self.pitch_mm)
+        return float(sum(self.effective_notch_lengths()) + self.segments * self.uncut_length_mm)
+
+    def effective_notch_lengths(self) -> list[float]:
+        """Per-notch heights h_j (mm), base to tip."""
+        if self.notch_lengths_mm is not None and len(self.notch_lengths_mm) == int(self.segments):
+            return [float(v) for v in self.notch_lengths_mm]
+        return [float(self.notch_length_mm)] * int(self.segments)
 
     @property
     def total_length_mm(self) -> float:
@@ -527,6 +540,11 @@ class SectionSpec:
             "end_effector_mm": float(self.end_effector_mm),
             "notch_depths_outer_mm": [float(v) for v in g_out],
             "notch_depths_inner_mm": [float(v) for v in g_in],
+            # PCC is a constant-curvature arc model: it keeps the mean height.
+            "notch_lengths_mm": (
+                None if pcc or self.notch_lengths_mm is None else self.effective_notch_lengths()
+            ),
+            "rigid_rings": bool(not pcc and (self.rigid_rings or self.notch_lengths_mm is not None)),
             "material": self.material.to_core_dict(),
             "inner_material": (
                 self.inner_material.to_core_dict()
@@ -714,6 +732,8 @@ class RobotSpec:
                         "gap": 0.0,
                         "riffleDeg": 68.75,
                         "maxCurvature": 0.02,
+                        # Studio sizes it from the upstream sections' peak notch curvature
+                        "maxCurvatureAuto": True,
                     },
                     "customNotches": {
                         "gOuter": sec.effective_outer_depths(),
@@ -721,6 +741,11 @@ class RobotSpec:
                         "qDesign": push_pull,
                         "notchLength": float(sec.notch_length_mm),
                         "uncutLength": float(sec.uncut_length_mm),
+                        **(
+                            {"notchLengths": sec.effective_notch_lengths()}
+                            if sec.notch_lengths_mm is not None
+                            else {}
+                        ),
                         "phiOuter": 0.0,
                     },
                     "notes": (
@@ -850,6 +875,13 @@ class RobotSpec:
                 else active_len * beta / max(n_seg, 1)
             )
 
+            h_raw = cn.get("notchLengths")
+            notch_lengths = (
+                [float(v) for v in h_raw] if isinstance(h_raw, list) and len(h_raw) == n_seg else None
+            )
+            if notch_lengths:
+                notch_len = float(sum(notch_lengths) / len(notch_lengths))
+
             g_outer = [float(v) for v in g_outer_raw] if g_outer_raw else None
             g_inner = [float(v) for v in g_inner_raw] if g_inner_raw else None
             mean_go = float(sum(g_outer) / len(g_outer)) if g_outer else 0.0
@@ -879,6 +911,8 @@ class RobotSpec:
                     material=mat_outer,
                     inner_material=mat_inner,
                     cut_type=str(s.get("cutType", "chord")),
+                    notch_lengths_mm=notch_lengths,
+                    rigid_rings=notch_lengths is not None,
                 )
             )
 

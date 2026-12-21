@@ -156,3 +156,198 @@ def test_cosserat_optimization_respects_strain_limit():
     )
     re = evaluate_cosserat(free.robot)
     assert re.notch_utilizations and len(re.notch_utilizations) == 2
+
+
+def test_min_uncut_ring_is_respected():
+    from cppr_curve_optimization import sections_from_stacked_tubes
+
+    target = make_spatial_3d_curve(length_mm=150.0)
+    # short template rings, so the optimizer would shrink them toward the old 0.5 mm floor
+    secs = sections_from_stacked_tubes(
+        ["5.994x0.254", "5.001x0.239", "6.900x0.230", "8.000x0.328"],
+        cut_type="radial",
+        material=MaterialSpec.nitinol(),
+        notch_length_mm=5.0,
+        uncut_length_mm=0.8,
+    )
+    init = initialize_robot_for_curve(
+        target.points_mm, template_sections=secs, segments_per_section=8, min_uncut_mm=1.2
+    )
+    assert all(s.uncut_length_mm >= 1.2 - 1e-9 for s in init.sections)
+    pcc = optimize_pcc(init, target.points_mm, max_depth_frac=0.9, min_uncut_mm=1.2)
+    assert all(s.uncut_length_mm >= 1.2 - 1e-9 for s in pcc.robot.sections)
+    # a start below the floor is raised to it, and the Cosserat stage never goes below it
+    start = pcc.robot.clone()
+    start.sections[0].uncut_length_mm = 0.6
+    cos = optimize_cosserat(
+        start, target.points_mm, profile_degree=2, max_depth_frac=0.9, max_nfev=15, min_uncut_mm=1.2, verbose=False
+    )
+    assert all(s.uncut_length_mm >= 1.2 - 1e-9 for s in cos.robot.sections)
+
+
+def test_min_section_length_balances_the_split():
+    from cppr_curve_optimization import sections_from_stacked_tubes
+
+    target = make_spatial_3d_curve(length_mm=150.0)
+    secs = sections_from_stacked_tubes(
+        ["5.994x0.254", "5.001x0.239", "6.900x0.230", "8.000x0.328"],
+        cut_type="radial",
+        material=MaterialSpec.nitinol(),
+        notch_length_mm=5.0,
+        uncut_length_mm=5.0,
+    )
+    init = initialize_robot_for_curve(target.points_mm, template_sections=secs, segments_per_section=8)
+    pcc = optimize_pcc(init, target.points_mm, max_depth_frac=0.8, min_section_length_mm=65.0)
+    # a soft penalty: each section ends within a few tenths of a millimetre of the minimum, or above it
+    assert all(s.notched_span_mm >= 65.0 - 0.5 for s in pcc.robot.sections)
+    cos = optimize_cosserat(
+        pcc.robot, target.points_mm, profile_degree=2, max_depth_frac=0.8, max_nfev=15, min_section_length_mm=65.0, verbose=False
+    )
+    assert all(s.notched_span_mm >= 65.0 - 0.5 for s in cos.robot.sections)
+
+
+def test_height_profile_keeps_the_mean_and_round_trips():
+    from cppr_curve_optimization.optimizer import coeffs_from_heights, heights_from_coeffs
+
+    h = heights_from_coeffs(4.0, 10, [0.5, -0.3], 2)
+    assert abs(np.mean(h) - 4.0) < 1e-9
+    assert h[-1] > h[0]
+    back = heights_from_coeffs(4.0, 10, coeffs_from_heights(h, 2), 2)
+    assert np.allclose(back, h, atol=1e-9)
+
+
+def test_per_notch_heights_reach_the_core_and_studio(tmp_path):
+    from cppr_curve_optimization import sections_from_stacked_tubes
+    from cppr_curve_optimization.buckling import notch_buckling
+
+    target = make_spatial_3d_curve(length_mm=150.0)
+    secs = sections_from_stacked_tubes(
+        ["5.994x0.254", "5.001x0.239", "6.900x0.230", "8.000x0.328"],
+        cut_type="radial",
+        material=MaterialSpec.nitinol(),
+        notch_length_mm=5.0,
+        uncut_length_mm=2.0,
+    )
+    robot = initialize_robot_for_curve(target.points_mm, template_sections=secs, segments_per_section=8)
+    sec = robot.sections[0]
+    sec.notch_lengths_mm = [float(v) for v in np.linspace(7.0, 3.0, sec.segments)]
+    assert abs(sec.notched_span_mm - (sum(sec.notch_lengths_mm) + sec.segments * sec.uncut_length_mm)) < 1e-9
+    core = sec.to_core_dict()
+    assert core["notch_lengths_mm"] == sec.notch_lengths_mm and core["rigid_rings"] is True
+    assert sec.to_core_dict(pcc=True)["notch_lengths_mm"] is None
+    solve = evaluate_cosserat(robot)
+    assert solve.converged and len(notch_buckling(robot, solve)[0]) == sec.segments
+
+    path = tmp_path / "h.cppr.json"
+    robot.save_json(path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    seg = data["segments"][0]
+    assert seg["customNotches"]["notchLengths"] == sec.notch_lengths_mm
+    assert abs(seg["activeLength"] - sec.notched_span_mm) < 1e-9
+    loaded = RobotSpec.load_json(path)
+    assert np.allclose(loaded.sections[0].notch_lengths_mm, sec.notch_lengths_mm)
+    assert loaded.sections[1].notch_lengths_mm is None
+
+
+def test_cosserat_optimizes_notch_heights():
+    from cppr_curve_optimization import sections_from_stacked_tubes
+
+    target = make_spatial_3d_curve(length_mm=150.0)
+    secs = sections_from_stacked_tubes(
+        ["5.994x0.254", "5.001x0.239", "6.900x0.230", "8.000x0.328"],
+        cut_type="radial",
+        material=MaterialSpec.nitinol(),
+        notch_length_mm=5.0,
+        uncut_length_mm=5.0,
+    )
+    init = initialize_robot_for_curve(target.points_mm, template_sections=secs, segments_per_section=8, min_uncut_mm=2.0)
+    pcc = optimize_pcc(init, target.points_mm, max_depth_frac=0.8, min_uncut_mm=2.0)
+    from cppr_curve_optimization.optimizer import _better, _cosserat_passes
+
+    kw = dict(profile_degree=2, max_depth_frac=0.8, max_nfev=15, min_uncut_mm=2.0, verbose=False)
+    joint = _cosserat_passes(pcc.robot, target.points_mm, 200.0, 1.0, optimize_notch_heights=True, **kw)
+    for sec in joint.robot.sections:
+        h = sec.effective_notch_lengths()
+        assert sec.notch_lengths_mm is not None and sec.rigid_rings
+        assert len(h) == sec.segments and min(h) >= 0.5
+        assert abs(sec.notch_length_mm - np.mean(h)) < 1e-9
+        assert sec.uncut_length_mm >= 2.0 - 1e-9
+
+    # the public entry point keeps the better of the per-notch and the uniform-height searches
+    uniform = _cosserat_passes(pcc.robot, target.points_mm, 200.0, 1.0, rigid_rings=True, **kw)
+    best = optimize_cosserat(pcc.robot, target.points_mm, optimize_notch_heights=True, **kw)
+    assert all(s.rigid_rings for s in best.robot.sections)
+    assert not _better(uniform, best, True, 1.0) and not _better(joint, best, True, 1.0)
+
+
+def test_tip_load_response_and_stiffness_objective():
+    from cppr_curve_optimization import sections_from_stacked_tubes
+    from cppr_curve_optimization.stiffness import tip_direction, tip_load_response
+
+    target = make_spatial_3d_curve(length_mm=150.0)
+    secs = sections_from_stacked_tubes(
+        ["5.994x0.254", "5.001x0.239", "6.900x0.230", "8.000x0.328"],
+        cut_type="radial",
+        material=MaterialSpec.nitinol(),
+        notch_length_mm=5.0,
+        uncut_length_mm=2.0,
+    )
+    init = initialize_robot_for_curve(target.points_mm, template_sections=secs, segments_per_section=8, min_uncut_mm=2.0)
+    pcc = optimize_pcc(init, target.points_mm, max_depth_frac=0.8, min_uncut_mm=2.0)
+
+    solve = evaluate_cosserat(pcc.robot)
+    small = tip_load_response(pcc.robot, 0.2, solve=solve)
+    large = tip_load_response(pcc.robot, 0.4, solve=solve)
+    assert small.loaded.converged and large.loaded.converged
+    assert np.allclose(small.direction, -tip_direction(solve))
+    assert 0.0 < small.deflection_mm < large.deflection_mm
+    assert pcc.robot.tip_load_world == (0.0,) * 6  # the robot itself is not modified
+
+    kw = dict(profile_degree=2, max_depth_frac=0.8, max_nfev=12, min_uncut_mm=2.0, verbose=False)
+    loose = optimize_cosserat(pcc.robot, target.points_mm, tip_force_n=1.0, stiffness_weight=0.01, tip_angle_weight=0.5, **kw)
+    stiff = optimize_cosserat(pcc.robot, target.points_mm, tip_force_n=1.0, stiffness_weight=10.0, tip_angle_weight=0.5, **kw)
+    for res in (loose, stiff):
+        assert res.tip_load is not None and res.tip_load.loaded.converged
+        assert res.tip_angle_deg is not None and res.score_mm >= res.metrics.rms_mm
+    assert stiff.tip_load.deflection_mm < loose.tip_load.deflection_mm
+
+
+def test_notch_count_search_ranks_full_runs():
+    from cppr_curve_optimization import optimize_notch_counts, sections_from_stacked_tubes
+    from cppr_curve_optimization.optimizer import _better
+
+    target = make_spatial_3d_curve(length_mm=150.0)
+    secs = sections_from_stacked_tubes(
+        ["5.994x0.254", "5.001x0.239", "6.900x0.230", "8.000x0.328"],
+        cut_type="radial",
+        material=MaterialSpec.nitinol(),
+        notch_length_mm=5.0,
+        uncut_length_mm=2.0,
+    )
+    search = optimize_notch_counts(
+        target.points_mm,
+        template_sections=secs,
+        counts=(5, 6, 7),
+        mode="refine",
+        min_uncut_mm=2.0,
+        pcc_kwargs=dict(max_depth_frac=0.8, max_nfev=60),
+        cosserat_kwargs=dict(profile_degree=1, max_depth_frac=0.8, max_nfev=6),
+        max_workers=2,
+        verbose=False,
+    )
+    evaluated = set(search.evaluated)
+    assert {(5, 5), (6, 6), (7, 7)} <= evaluated
+    b = search.best.counts
+    # refinement: every combination within one notch of the best equal count was tried
+    assert any(c[0] != c[1] for c in evaluated)
+    assert all(c.result is not None for c in search.candidates)
+    for cand in search.candidates:
+        assert [s.segments for s in cand.result.robot.sections] == list(cand.counts)
+        assert not _better(cand.result, search.result, True, 1.0)
+    assert [s.segments for s in search.result.robot.sections] == list(b)
+    assert len(search.table().splitlines()) == len(search.candidates)
+
+    import pytest
+
+    with pytest.raises(ValueError):
+        initialize_robot_for_curve(target.points_mm, template_sections=secs, segments_per_section=[5, 6, 7])

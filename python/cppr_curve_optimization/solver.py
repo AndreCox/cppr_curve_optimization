@@ -32,6 +32,8 @@ class SolveResult:
     notch_utilizations: list[list[float]] | None = None
     #: Per-section lists of per-notch peak strains (fraction), base to tip.
     notch_strains: list[list[float]] | None = None
+    #: Per-section lists of per-notch in-plane curvatures ``(outer, inner)``, 1/m, base to tip.
+    notch_kappas: list[list[tuple[float, float]]] | None = None
 
     @property
     def within_strain_limit(self) -> bool:
@@ -69,6 +71,13 @@ def _solve_result(raw: dict) -> SolveResult:
             [float(n["utilization"]) for n in sec.get("notch_strains", [])] for sec in sections
         ],
         notch_strains=[[float(n["max_strain"]) for n in sec.get("notch_strains", [])] for sec in sections],
+        notch_kappas=[
+            [
+                (float(n.get("kappa_outer_per_m", 0.0)), float(n.get("kappa_inner_per_m", 0.0)))
+                for n in sec.get("notch_strains", [])
+            ]
+            for sec in sections
+        ],
     )
 
 

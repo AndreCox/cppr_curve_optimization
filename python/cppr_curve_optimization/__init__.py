@@ -36,6 +36,11 @@ from cppr_curve_optimization.plotting import (
     plot_notch_profiles,
     plot_target_curve,
 )
+from cppr_curve_optimization.search import (
+    NotchCountCandidate,
+    NotchCountSearch,
+    optimize_notch_counts,
+)
 from cppr_curve_optimization.solver import (
     CurveFitMetrics,
     SolveResult,
@@ -50,6 +55,8 @@ __all__ = [
     "CurveAnalysis",
     "CurveFitMetrics",
     "MaterialSpec",
+    "NotchCountCandidate",
+    "NotchCountSearch",
     "OptimizationResult",
     "RobotSpec",
     "SectionSpec",
@@ -69,6 +76,7 @@ __all__ = [
     "make_planar_s_curve",
     "make_spatial_3d_curve",
     "optimize_cosserat",
+    "optimize_notch_counts",
     "optimize_pcc",
     "parametric_curve",
     "plot_actuation_sweep",
